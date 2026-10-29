@@ -1576,6 +1576,7 @@ export class PaperOrganizationStore {
     const initialized = Boolean((this.database.prepare(`SELECT last_successful_at FROM projection_state
       WHERE projection='paper-catalog'`).pluck().get() as string | null | undefined));
     const scannedPaths = new Set(scanned.map((item) => item.relativePath));
+    const completedManifestWrites = new Map<string, string>();
     const conflicts: Array<{
       targetId: string | null;
       targetKind: "paper" | "topic";
@@ -1587,6 +1588,11 @@ export class PaperOrganizationStore {
       const trusted = trustedWrite?.targetPath === item.relativePath && trustedWrite.resultHash === item.hash;
       const accepted = acceptedReconciliations.has(reconciliationKey(item.relativePath, item.hash));
       if (trusted || accepted || known?.hash === item.hash || (!known && !initialized)) return [];
+      if (item.targetKind === "paper" &&
+          this.isCompletedManifestWrite(item.relativePath, item.hash, known?.hash ?? null, known?.targetId)) {
+        completedManifestWrites.set(item.relativePath, item.hash);
+        return [];
+      }
       return [{
         targetId: known?.targetId ?? null,
         targetKind: item.targetKind,
@@ -1835,6 +1841,15 @@ export class PaperOrganizationStore {
             JSON.stringify(paper.authors), JSON.stringify(paper.externalIdentities), paper.year, searchText, paper.updatedAt);
         this.database.prepare("INSERT INTO paper_catalog_fts(paper_id,search_text) VALUES (?,?)")
           .run(paper.id, searchText);
+      }
+      // These are duplicate reports of an application write, not external review decisions.
+      for (const [targetPath, actualHash] of completedManifestWrites) {
+        this.database.prepare(`UPDATE proposals SET review_status='superseded',decided_at=?
+          WHERE proposal_type='reconciliation' AND review_status='pending'
+            AND json_extract(payload_json,'$.targetPath')=?
+            AND json_extract(payload_json,'$.actualHash')=?
+            AND json_extract(payload_json,'$.source') IN ('invalid-markdown-rebuild','external-markdown-rebuild')`)
+          .run(rebuiltAt, targetPath, actualHash);
       }
       this.database.prepare(`UPDATE projection_state SET last_successful_at=?,rebuilt_at=?,updated_at=?
         WHERE projection='paper-catalog'`).run(rebuiltAt, rebuiltAt, rebuiltAt);
@@ -2117,6 +2132,22 @@ export class PaperOrganizationStore {
     };
   }
 
+  private isCompletedManifestWrite(targetPath: string, actualHash: string, expectedHash: string | null, paperId?: string): boolean {
+    const completed = this.database.prepare(`SELECT p.id,p.current_version_id FROM knowledge_write_requests w
+      JOIN papers p ON p.id=json_extract(w.payload_json,'$.paperId')
+      WHERE w.request_type='paper-manifest' AND w.phase='complete'
+        AND w.target_path=? AND w.result_hash=? AND (? IS NULL OR p.id=?)
+        AND json_extract(w.payload_json,'$.expectedHash') IS ?
+        AND json_extract(w.payload_json,'$.versionId')=p.current_version_id LIMIT 1`)
+      .get(targetPath, actualHash, paperId ?? null, paperId ?? null, expectedHash) as
+      { id: string; current_version_id: string } | undefined;
+    if (!completed) return false;
+    try {
+      const { data } = parseFrontmatter(readFileSync(join(this.layout.vaultRoot, targetPath), "utf8"));
+      return data.id === completed.id && data.current_version_id === completed.current_version_id;
+    } catch { return false; }
+  }
+
   private readPaper(path: string): {
     id: string;
     title: string;
@@ -2168,8 +2199,13 @@ function organizationFromData(data: Record<string, unknown>): PaperOrganizationI
     return { name: alias.name, kind: alias.kind, preferred: alias.preferred };
   }) : [];
   const directions = Array.isArray(data.directions) ? data.directions.map((value) => {
-    const direction = value as { topic_id?: unknown; role?: unknown };
-    return { topicId: direction.topic_id, role: direction.role };
+    if (!value || typeof value !== "object") throw new PaperOrganizationStoreError("paper-direction-invalid", 409);
+    const direction = value as { topic_id?: unknown; topicId?: unknown; role?: unknown };
+    if ("topic_id" in direction && "topicId" in direction && direction.topic_id !== direction.topicId) {
+      throw new PaperOrganizationStoreError("paper-direction-invalid", 409);
+    }
+    // Older version-activation manifests serialized the runtime field name verbatim.
+    return { topicId: "topic_id" in direction ? direction.topic_id : direction.topicId, role: direction.role };
   }) : [];
   return validatePaperOrganization({ aliases, directions });
 }

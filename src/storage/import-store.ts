@@ -646,7 +646,7 @@ export class ImportStore {
     const directions = (this.#database.prepare(`SELECT topic_id,assignment_role FROM paper_direction_assignments
       WHERE paper_id=? ORDER BY CASE assignment_role WHEN 'primary' THEN 0 ELSE 1 END,topic_id`).all(paperId) as
       Array<{ topic_id: string; assignment_role: "primary" | "secondary" }>).map((direction) =>
-      ({ topicId: direction.topic_id, role: direction.assignment_role }));
+      ({ topic_id: direction.topic_id, role: direction.assignment_role }));
     const summaryPath = this.#database.prepare("SELECT markdown_path FROM summary_revisions WHERE id=?").pluck().get(summaryId) as string;
     const markdown = `---\nid: "${paperId}"\ntype: paper\ntitle: "${title}"\nauthors: ${JSON.stringify(metadata.authors)}\nyear: ${metadata.year}\nvenue: null\nexternal_identities:\n  ${identity.identity_type}: "${identity.normalized_value}"\nacquisition_status: ingested\norigin: manual-import\ncurrent_version_id: "${versionId}"\ncurrent_summary_revision_id: "${summaryId}"\npaper_code_links: []\nread_status: read\nstatus: active\naliases: ${JSON.stringify(aliases)}\ndirections: ${JSON.stringify(directions)}\ntopics: []\nconcepts: []\ntags: []\ncreated: ${now.slice(0, 10)}\nupdated: ${now.slice(0, 10)}\n---\n\n# ${title}\n\n## Current reading\n\n- Current Paper Version: ${versionId}\n- Active Paper Summary: [[${summaryPath.replace(/\.md$/, "")}]]\n\n## Confirmed Takeaways\n\n| Takeaway | Active revision | Evidence | Status |\n|---|---|---|---|\n`;
     const hash = createHash("sha256").update(markdown).digest("hex");

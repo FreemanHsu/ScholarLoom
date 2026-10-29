@@ -158,6 +158,17 @@ npm run restore -- /path/to/new-snapshot /path/to/new-empty-data-root
 
 ScholarLoom 当前不负责自动调度或远端传输。请将已验证的快照交给你选择的备份系统保存。
 
+### 论文升版后的审核误报
+
+旧版本在确认论文升版时，可能将研究方向字段写为 `topicId`，导致审核中心对同一个
+`paper.md` 同时报告 `paper-direction-invalid` 和外部 Markdown 变化。
+更新代码并重新启动后，应用会兼容读取旧字段，并核对已完成的内部写入记录、文件 hash、
+旧投影 hash、Paper 身份及当前版本；完整目录校验通过后，对应误报会自动标为 `superseded`。
+这一恢复过程保留 Markdown 原文和历史审核记录，无需手工采用或拒绝这两条误报。
+
+确有外部编辑、写入未完成或 hash／版本不匹配时，记录仍留在审核中心等待处理。
+恢复边界见 [ADR 0015](docs/adr/0015-arxiv-version-review-and-frozen-conversations.md)。
+
 ## 开发与验证
 
 开发模式需要分别启动 Fastify 和 Vite：
