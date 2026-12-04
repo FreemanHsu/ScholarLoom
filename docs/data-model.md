@@ -131,6 +131,21 @@ both External Identities.
 A citation may create a metadata-only Paper. Importing it later upgrades the same
 entity rather than creating another Paper.
 
+An arXiv Paper's internal ID is a readable label (`paper:<first-author>:<year>:<title
+slug>`), not its identity. The arXiv External Identity decides deduplication: an
+already-known arXiv ID reuses its Paper, and a label already used by a different Paper
+receives a `-arxiv-<normalized id>` suffix. Two works must never merge because their
+labels collide.
+
+All Markdown artifacts of one Paper (`paper.md`, Summary revisions, Takeaways) live in
+one vault directory under `library/papers/`. An existing directory, from the Paper
+manifest, an earlier Summary, or a pending write intent, is reused, so title changes
+never split a Paper. A new directory uses the Latin title slug. It never reuses a
+directory that another Paper or an unknown occupant already owns; that case, and a
+title with no Latin characters, get a deterministic `-<8 hex>` / `paper-<8 hex>` suffix
+derived from the Paper ID. YAML string values written into frontmatter are serialized
+as JSON-compatible quoted scalars.
+
 ### 5.2 Paper Version
 
 Paper Version represents an immutable arXiv or publication form. It owns its PDF,
@@ -182,6 +197,12 @@ detected Paper Version and `paper-version-update` Proposal; current content is n
 changed until review. Review opens the candidate Artifact and, on acceptance, makes it
 current before running the existing extraction and Summary lifecycle. Retry input freezes the source identity, canonical URL, content
 hash, and stored PDF Artifact.
+
+Direct PDF bibliographic metadata is inferred, so an operator may correct it from the
+frozen original (ADR 0007). The correction is a `paper-metadata` KnowledgeWriteRequest
+against `paper.md`; its metadata-commit transaction updates `papers.title`, the current
+`paper_versions.metadata_json`, and every `paper_external_identities.metadata_json` for
+that Paper. It never changes the Paper id, vault directory, Paper Version, or Summary.
 
 ### 5.3 Code Repository and Snapshot
 

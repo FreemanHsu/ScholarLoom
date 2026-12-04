@@ -1,3 +1,4 @@
+import { PdfMetadataExtractor } from "./adapters/pdf-metadata.js";
 import { createSnapshot, migrateLegacyData, repairDataRootPermissions, restoreSnapshot, verifySnapshot } from "./storage/data-operations.js";
 import { defaultDataRoot, initializeDataRoot, openDataRoot } from "./storage/layout.js";
 import {
@@ -11,6 +12,7 @@ import {
   readPlan,
   writeExclusiveJson,
 } from "./storage/paper-topics-migration.js";
+import { applyPaperMetadataCorrections, planPaperMetadataCorrections } from "./storage/paper-metadata-correction.js";
 
 async function main(): Promise<void> {
   const [command, first, second] = process.argv.slice(2);
@@ -49,6 +51,19 @@ async function main(): Promise<void> {
     const layout = openDataRoot(first ?? process.env.SCHOLARLOOM_DATA_ROOT ?? defaultDataRoot());
     repairDataRootPermissions(layout);
     console.log(JSON.stringify({ repaired: true, dataRoot: layout.root }, null, 2));
+    return;
+  }
+  if (command === "paper-metadata") {
+    const args = process.argv.slice(3);
+    const apply = args.includes("--apply");
+    const paperIds = args.filter((arg) => arg !== "--apply");
+    const layout = openDataRoot(process.env.SCHOLARLOOM_DATA_ROOT ?? defaultDataRoot());
+    const corrections = await planPaperMetadataCorrections(layout, new PdfMetadataExtractor(), paperIds);
+    const changes = corrections.filter((correction) => correction.changedFields.length > 0);
+    const result = apply ? applyPaperMetadataCorrections(layout, changes) : null;
+    console.log(JSON.stringify({ dataRoot: layout.root, checked: corrections.length, changes,
+      unavailable: corrections.filter((correction) => correction.error), applied: result }, null, 2));
+    if (result?.some((item) => !item.applied)) process.exitCode = 1;
     return;
   }
   if (command === "paper-topics") {
@@ -114,7 +129,7 @@ async function main(): Promise<void> {
     }
     throw new Error("Usage: ... paper-topics <inventory|plan|migrate-copy|schemas>");
   }
-  throw new Error("Usage: tsx src/data-cli.ts <init|snapshot|verify|restore|migrate-legacy|repair-permissions|paper-topics>");
+  throw new Error("Usage: tsx src/data-cli.ts <init|snapshot|verify|restore|migrate-legacy|repair-permissions|paper-topics|paper-metadata>");
 }
 
 main().catch((error: unknown) => {

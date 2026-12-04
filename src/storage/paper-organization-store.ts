@@ -61,6 +61,8 @@ export type CatalogPaper<T extends BasePaper = BasePaper> = T & {
   };
 };
 
+export type OrganizationReadContext = { materialization: Map<string, string> };
+
 export type OrganizationQueueQuery = {
   view: "pending" | "attention" | "all";
   section?: "alias" | "primary" | "secondary";
@@ -223,7 +225,7 @@ export class PaperOrganizationStore {
       .get(paperId) as { markdown_path: string; markdown_hash: string } | undefined;
     if (!manifest) throw new PaperOrganizationStoreError("paper-organization-source-busy", 409);
     const activeWrite = this.database.prepare(`SELECT 1 FROM knowledge_write_requests
-      WHERE target_path=? AND request_type IN ('paper-manifest','paper-organization')
+      WHERE target_path=? AND request_type IN ('paper-manifest','paper-organization','paper-metadata')
         AND phase NOT IN ('complete','failed','conflicted') LIMIT 1`).get(manifest.markdown_path);
     if (activeWrite) throw new PaperOrganizationStoreError("paper-organization-source-busy", 409);
     const path = join(this.layout.vaultRoot, manifest.markdown_path);
@@ -825,6 +827,17 @@ export class PaperOrganizationStore {
     }
     for (const direction of organization.directions) this.requireDirection(direction.topicId);
     const before = organizationFromData(parsed.data);
+    const expected = (input as { expected?: unknown }).expected;
+    if (expected !== undefined && !retrying && !continuing) {
+      // Shared LAN editors submit the organization they started from. A different current state means
+      // someone else saved in between; overwriting it would silently drop their aliases or directions.
+      const base = organizationSignature(validatePaperOrganization(expected));
+      const current = organizationSignature(before);
+      if (base !== current && base !== organizationSignature(this.projectedOrganization(paperId)) &&
+          organizationSignature(organization) !== current) {
+        throw new PaperOrganizationStoreError("paper-organization-stale", 409);
+      }
+    }
     if (retrying && JSON.stringify(before) !== JSON.stringify(this.projectedOrganization(paperId))) {
       throw new PaperOrganizationStoreError("paper-organization-retry-review-required", 409);
     }
@@ -1096,6 +1109,52 @@ export class PaperOrganizationStore {
     return decision;
   }
 
+  // Operator correction of bibliographic metadata that an import heuristic got wrong. paper.md stays the
+  // knowledge authority; the same recoverable write also repairs the SQLite operational copies.
+  correctPaperMetadata(paperId: string, metadata: { title: string; authors: string[]; year: number },
+    idempotencyKey: string): { paperId: string; title: string; authors: string[]; year: number } {
+    const title = metadata.title.replace(/\s+/g, " ").trim();
+    const authors = metadata.authors.map((author) => author.replace(/\s+/g, " ").trim()).filter(Boolean);
+    if (!title || authors.length === 0 || !Number.isInteger(metadata.year) || metadata.year < 1900 || metadata.year > 2100) {
+      throw new PaperOrganizationStoreError("paper-metadata-invalid");
+    }
+    const manifest = this.database.prepare("SELECT markdown_path,markdown_hash FROM paper_manifests WHERE paper_id=?")
+      .get(paperId) as { markdown_path: string; markdown_hash: string } | undefined;
+    if (!manifest) throw new PaperOrganizationStoreError("paper-not-found", 404);
+    const target = join(this.layout.vaultRoot, manifest.markdown_path);
+    if (!existsSync(target) || hashFile(target) !== manifest.markdown_hash) {
+      throw new PaperOrganizationStoreError("paper-organization-source-drift", 409);
+    }
+    const currentMarkdown = readFileSync(target, "utf8");
+    const parsed = parseFrontmatter(currentMarkdown);
+    if (String(parsed.data.id) !== paperId) throw new PaperOrganizationStoreError("paper-organization-source-drift", 409);
+    const organization = organizationFromData(parsed.data);
+    if (organization.aliases.some((alias) => normalizePaperLookup(alias.name) === normalizePaperLookup(title))) {
+      throw new PaperOrganizationStoreError("paper-alias-matches-canonical-title");
+    }
+    const previousTitle = String(parsed.data.title ?? "");
+    parsed.document.set("title", title);
+    parsed.document.set("authors", authors);
+    parsed.document.set("year", metadata.year);
+    parsed.document.set("updated", this.now().toISOString().slice(0, 10));
+    const body = previousTitle && parsed.body.startsWith(`\n# ${previousTitle}\n`)
+      ? `\n# ${title}\n${parsed.body.slice(`\n# ${previousTitle}\n`.length)}` : parsed.body;
+    const markdown = `---\n${parsed.document.toString().trimEnd()}\n---\n${body}`;
+    const response = { paperId, title, authors, year: metadata.year };
+    this.commitOrganization({
+      requestType: "paper-metadata",
+      targetPath: manifest.markdown_path,
+      markdown,
+      paperId,
+      expectedHash: manifest.markdown_hash,
+      proposalIds: [],
+      idempotencyKey,
+      response,
+      paperMetadata: { title, authors, year: metadata.year },
+    });
+    return response;
+  }
+
   organizationProposalState(proposalId: string): {
     applicability: "ready" | "blocked" | "stale";
     materialization: "not-started" | "applying" | "succeeded" | "failed" | "conflicted";
@@ -1146,7 +1205,30 @@ export class PaperOrganizationStore {
     return { applicability, materialization };
   }
 
-  organizationProposalLightState(proposalId: string): {
+  // One pass over knowledge_write_requests resolves the materialization phase of every Proposal.
+  // Queue views call this once instead of scanning the table per Proposal.
+  organizationReadContext(): OrganizationReadContext {
+    const rows = this.database.prepare(`SELECT ids.value proposal_id,w.phase FROM knowledge_write_requests w,
+      json_each(w.payload_json,'$.proposalIds') ids ORDER BY w.created_at`).all() as
+      Array<{ proposal_id: string; phase: string }>;
+    const materialization = new Map<string, string>();
+    for (const row of rows) materialization.set(row.proposal_id, row.phase);
+    return { materialization };
+  }
+
+  private proposalMaterialization(proposalId: string, context?: OrganizationReadContext):
+    "not-started" | "applying" | "succeeded" | "failed" | "conflicted" {
+    const phase = context ? context.materialization.get(proposalId)
+      : (this.database.prepare(`SELECT phase FROM knowledge_write_requests w
+        WHERE EXISTS (SELECT 1 FROM json_each(w.payload_json,'$.proposalIds') ids WHERE ids.value=?)
+        ORDER BY w.created_at DESC LIMIT 1`).get(proposalId) as { phase: string } | undefined)?.phase;
+    return phase === undefined ? "not-started"
+      : phase === "complete" ? "succeeded"
+        : phase === "failed" ? "failed"
+          : phase === "conflicted" ? "conflicted" : "applying";
+  }
+
+  organizationProposalLightState(proposalId: string, context?: OrganizationReadContext): {
     applicability: "ready" | "blocked" | "stale";
     materialization: "not-started" | "applying" | "succeeded" | "failed" | "conflicted";
   } {
@@ -1178,17 +1260,10 @@ export class PaperOrganizationStore {
       applicability = !primary ? "blocked"
         : primary === payload.conditionedOnPrimaryTopicId ? "ready" : "stale";
     }
-    const write = this.database.prepare(`SELECT phase FROM knowledge_write_requests w
-      WHERE EXISTS (SELECT 1 FROM json_each(w.payload_json,'$.proposalIds') ids WHERE ids.value=?)
-      ORDER BY w.created_at DESC LIMIT 1`).get(proposalId) as { phase: string } | undefined;
-    const materialization = !write ? "not-started"
-      : write.phase === "complete" ? "succeeded"
-        : write.phase === "failed" ? "failed"
-          : write.phase === "conflicted" ? "conflicted" : "applying";
-    return { applicability, materialization };
+    return { applicability, materialization: this.proposalMaterialization(proposalId, context) };
   }
 
-  readOrganizationForPaper(paperId: string, verifyLive = true): {
+  readOrganizationForPaper(paperId: string, verifyLive = true, context?: OrganizationReadContext): {
     runs: unknown[];
     suggestions: unknown[];
   } {
@@ -1233,7 +1308,7 @@ export class PaperOrganizationStore {
         ...JSON.parse(proposal.payload_json) as Record<string, unknown>,
         reviewStatus: proposal.review_status,
         ...(verifyLive ? this.organizationProposalState(proposal.id)
-          : this.organizationProposalLightState(proposal.id)),
+          : this.organizationProposalLightState(proposal.id, context)),
         sequence: proposal.sequence,
         createdAt: proposal.created_at,
         decidedAt: proposal.decided_at,
@@ -1270,13 +1345,24 @@ export class PaperOrganizationStore {
         updatedAt: paper.updated_at,
       }));
     const allCatalogPapers = new Map(this.decoratePapers(basePapers).map((paper) => [paper.id, paper]));
-    const catalogMatches = new Map(this.decoratePapers(basePapers, {
-      ...(query.q ? { q: query.q } : {}),
-    }).map((paper) => [paper.id, paper]));
+    const catalogMatches = query.q
+      ? new Map(this.decoratePapers(basePapers, { q: query.q }).map((paper) => [paper.id, paper]))
+      : allCatalogPapers;
+    // Each paper's read model is built once and shared by the filtered rows and the global counts.
+    const context = this.organizationReadContext();
+    const readModels = new Map<string, ReturnType<PaperOrganizationStore["readOrganizationForPaper"]>>();
+    const readModelFor = (paperId: string) => {
+      let readModel = readModels.get(paperId);
+      if (!readModel) {
+        readModel = this.readOrganizationForPaper(paperId, false, context);
+        readModels.set(paperId, readModel);
+      }
+      return readModel;
+    };
     const rows = lifecycleRows.flatMap((lifecycle) => {
       const paper = catalogMatches.get(lifecycle.paper_id);
       if (!paper) return [];
-      const readModel = this.readOrganizationForPaper(lifecycle.paper_id, false) as {
+      const readModel = readModelFor(lifecycle.paper_id) as {
         runs: Array<{ id: string; state: string; sequence: number; scope: string;
           outcomes: Record<string, unknown> | null; error: { code?: string } | null }>;
         suggestions: Array<{
@@ -1334,7 +1420,7 @@ export class PaperOrganizationStore {
     const allRows = lifecycleRows.map((lifecycle) => {
       const paper = allCatalogPapers.get(lifecycle.paper_id);
       if (!paper) return null;
-      const readModel = this.readOrganizationForPaper(lifecycle.paper_id, false) as {
+      const readModel = readModelFor(lifecycle.paper_id) as {
         runs: Array<{ state: string }>;
         suggestions: Array<{ reviewStatus: string; applicability: string; materialization: string }>;
       };
@@ -2191,6 +2277,13 @@ function parseFrontmatter(markdown: string): {
   if (document.errors.length) throw new PaperOrganizationStoreError("markdown-frontmatter-invalid", 409);
   const data = document.toJS() as Record<string, unknown>;
   return { document, data, body: match[2]! };
+}
+
+function organizationSignature(organization: PaperOrganizationInput): string {
+  return JSON.stringify({
+    aliases: organization.aliases.map((alias) => [alias.name, alias.kind, alias.preferred]).sort(),
+    directions: organization.directions.map((direction) => [direction.topicId, direction.role]).sort(),
+  });
 }
 
 function organizationFromData(data: Record<string, unknown>): PaperOrganizationInput {

@@ -13,7 +13,7 @@ import type { DownloadedPdf } from "../adapters/safe-pdf-downloader.js";
 import { migrate } from "./migrations.js";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import type { RepositoryAdapter } from "../adapters/git-repository.js";
-import { isRetryableImportJobState, requireImportJobState, type ImportJobError, type ImportJobState, type ImportStage } from "../domain/import-job.js";
+import { isRetryableImportJobState, requireImportJobState, type ImportActivity, type ImportJobError, type ImportJobState, type ImportStage } from "../domain/import-job.js";
 import { inspectDataRootAccess, type StorageLayout } from "./layout.js";
 import { recoverInterruptedRuns } from "./bootstrap-recovery.js";
 import { KnowledgeWriter } from "./knowledge-writer.js";
@@ -151,10 +151,13 @@ export type TakeawayReviewInput = {
 type ImportStatus = {
   importRequest: { id: string; paperId: string | null; resolutionStatus: string;
     error: { code: string; detail: string } | null };
-  jobs: Array<{ id: string; jobType: string; state: ImportJobState; progress: number; attempt: number; error: ImportJobError | null }>;
+  jobs: Array<{ id: string; jobType: string; state: ImportJobState; progress: number; attempt: number;
+    error: ImportJobError | null; activity?: ImportActivity }>;
+  versionProposal?: true;
 };
 
 type ImportJobHandle = { id: string; attempt: number; state: ImportJobState };
+const initialDirectSourceOutput = JSON.stringify({ activity: { stage: "pdf-download", receivedBytes: 0, totalBytes: null } satisfies ImportActivity });
 type ImportExecution = { paper: StoredPaper; arxivId?: string; version: number; importRequest: StoredImportRequest;
   job: ImportJobHandle; candidateProposalId?: string };
 type RetryImportResult = { ok: true; execution: ImportExecution; replayed: boolean } |
@@ -358,9 +361,8 @@ export class ImportStore {
         evidence: { id: anchorId, page: page.page, verified: quoteVerified } };
     });
     const structured = { ...result, claims };
-    const slug = input.paper.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "paper";
     const summaryVersion = input.paper.sourceType === "arxiv" ? `v${input.paper.version}` : `pdf-${input.paper.versionLabel.replace(/^sha256:/, "").slice(0, 12)}`;
-    const relativePath = join("library", "papers", slug, `summary-${summaryVersion}-r1.md`);
+    const relativePath = join(this.#paperDirectory(input.paper.id, input.paper.title), `summary-${summaryVersion}-r1.md`);
     const targetPath = join(this.#knowledgeRoot, relativePath);
     const skillHash = createHash("sha256").update(readFileSync(join(process.cwd(), "skills/paper-reading/SKILL.md"))).digest("hex");
     if (input.candidateProposalId) {
@@ -451,6 +453,44 @@ export class ImportStore {
     this.#database.prepare("UPDATE knowledge_write_requests SET phase='staged',updated_at=? WHERE id=?").run(now, writeId);
     this.#maybeFail("staged");
     this.#advanceSummaryWrite(writeId);
+    // A conflicted or blocked write leaves the Summary unpublished; the import must not report success.
+    const written = this.#database.prepare("SELECT phase FROM knowledge_write_requests WHERE id=?").pluck().get(writeId) as string;
+    if (written === "conflicted") throw new Error("knowledge-write-conflicted");
+    if (written !== "complete") throw new Error(`knowledge-write-incomplete:${written}`);
+  }
+
+  // Every Markdown artifact of a Paper lives in one vault directory. An existing directory is reused so
+  // title changes never split a Paper; new directories never reuse a directory another Paper already owns,
+  // which also covers titles without Latin characters whose slug would otherwise be empty.
+  #paperDirectory(paperId: string, title: string): string {
+    const claimed = this.#claimedPaperDirectory(paperId);
+    if (claimed) return claimed;
+    const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 120).replace(/-$/, "");
+    const suffix = createHash("sha256").update(paperId).digest("hex").slice(0, 8);
+    const preferred = join("library", "papers", slug || `paper-${suffix}`);
+    if (!this.#paperDirectoryTaken(preferred, paperId)) return preferred;
+    return join("library", "papers", `${slug || "paper"}-${suffix}`);
+  }
+
+  #claimedPaperDirectory(paperId: string): string | null {
+    const path = (this.#database.prepare("SELECT markdown_path FROM paper_manifests WHERE paper_id=?").pluck().get(paperId) ??
+      this.#database.prepare(`SELECT markdown_path FROM summary_revisions WHERE paper_id=?
+        ORDER BY created_at,id LIMIT 1`).pluck().get(paperId) ??
+      this.#database.prepare(`SELECT target_path FROM knowledge_write_requests
+        WHERE request_type IN ('summary','paper-manifest') AND json_extract(payload_json,'$.paperId')=?
+        ORDER BY created_at,id LIMIT 1`).pluck().get(paperId)) as string | undefined;
+    return path ? dirname(path) : null;
+  }
+
+  #paperDirectoryTaken(directory: string, paperId: string): boolean {
+    const prefix = `${directory}/%`;
+    const owners = this.#database.prepare(`SELECT paper_id FROM paper_manifests WHERE markdown_path LIKE ?
+      UNION SELECT paper_id FROM summary_revisions WHERE markdown_path LIKE ?
+      UNION SELECT json_extract(payload_json,'$.paperId') FROM knowledge_write_requests
+        WHERE request_type IN ('summary','paper-manifest','takeaway') AND target_path LIKE ?`)
+      .pluck().all(prefix, prefix, prefix) as Array<string | null>;
+    if (owners.some((owner) => owner !== paperId)) return true;
+    return owners.length === 0 && existsSync(join(this.#knowledgeRoot, directory));
   }
 
   #maybeFail(phase: "reserved" | "staged" | "renamed" | "metadata-committed" | "indexed"): void {
@@ -502,6 +542,10 @@ export class ImportStore {
           return;
         }
         if (existsSync(stagedPath)) unlinkSync(stagedPath);
+      } else if (!existsSync(stagedPath)) {
+        this.#database.prepare("UPDATE knowledge_write_requests SET phase='failed',error_code='staged-file-missing',updated_at=? WHERE id=?")
+          .run(new Date().toISOString(), writeId);
+        return;
       } else renameSync(stagedPath, targetPath);
       this.#database.prepare("UPDATE knowledge_write_requests SET phase='renamed',updated_at=? WHERE id=?").run(new Date().toISOString(), writeId);
       phase = "renamed";
@@ -616,10 +660,9 @@ export class ImportStore {
 
   #writePaperManifest(paperId: string, title: string, versionId: string, summaryId: string, now: string,
     advance = true): boolean {
-    const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "paper";
     const priorManifest = this.#database.prepare("SELECT markdown_path,markdown_hash FROM paper_manifests WHERE paper_id=?")
       .get(paperId) as { markdown_path: string; markdown_hash: string } | undefined;
-    const relativePath = priorManifest?.markdown_path ?? join("library", "papers", slug, "paper.md");
+    const relativePath = priorManifest?.markdown_path ?? join(this.#paperDirectory(paperId, title), "paper.md");
     const target = join(this.#knowledgeRoot, relativePath);
     const identity = this.#database.prepare(`SELECT identity_type,normalized_value,metadata_json FROM paper_external_identities
       WHERE paper_id=? ORDER BY CASE identity_type WHEN 'arxiv' THEN 0 ELSE 1 END,created_at LIMIT 1`).get(paperId) as
@@ -648,7 +691,7 @@ export class ImportStore {
       Array<{ topic_id: string; assignment_role: "primary" | "secondary" }>).map((direction) =>
       ({ topic_id: direction.topic_id, role: direction.assignment_role }));
     const summaryPath = this.#database.prepare("SELECT markdown_path FROM summary_revisions WHERE id=?").pluck().get(summaryId) as string;
-    const markdown = `---\nid: "${paperId}"\ntype: paper\ntitle: "${title}"\nauthors: ${JSON.stringify(metadata.authors)}\nyear: ${metadata.year}\nvenue: null\nexternal_identities:\n  ${identity.identity_type}: "${identity.normalized_value}"\nacquisition_status: ingested\norigin: manual-import\ncurrent_version_id: "${versionId}"\ncurrent_summary_revision_id: "${summaryId}"\npaper_code_links: []\nread_status: read\nstatus: active\naliases: ${JSON.stringify(aliases)}\ndirections: ${JSON.stringify(directions)}\ntopics: []\nconcepts: []\ntags: []\ncreated: ${now.slice(0, 10)}\nupdated: ${now.slice(0, 10)}\n---\n\n# ${title}\n\n## Current reading\n\n- Current Paper Version: ${versionId}\n- Active Paper Summary: [[${summaryPath.replace(/\.md$/, "")}]]\n\n## Confirmed Takeaways\n\n| Takeaway | Active revision | Evidence | Status |\n|---|---|---|---|\n`;
+    const markdown = `---\nid: "${paperId}"\ntype: paper\ntitle: ${JSON.stringify(title)}\nauthors: ${JSON.stringify(metadata.authors)}\nyear: ${metadata.year}\nvenue: null\nexternal_identities:\n  ${identity.identity_type}: "${identity.normalized_value}"\nacquisition_status: ingested\norigin: manual-import\ncurrent_version_id: "${versionId}"\ncurrent_summary_revision_id: "${summaryId}"\npaper_code_links: []\nread_status: read\nstatus: active\naliases: ${JSON.stringify(aliases)}\ndirections: ${JSON.stringify(directions)}\ntopics: []\nconcepts: []\ntags: []\ncreated: ${now.slice(0, 10)}\nupdated: ${now.slice(0, 10)}\n---\n\n# ${title}\n\n## Current reading\n\n- Current Paper Version: ${versionId}\n- Active Paper Summary: [[${summaryPath.replace(/\.md$/, "")}]]\n\n## Confirmed Takeaways\n\n| Takeaway | Active revision | Evidence | Status |\n|---|---|---|---|\n`;
     const hash = createHash("sha256").update(markdown).digest("hex");
     const writeId = `knowledge-write:paper-manifest:${paperId}:${versionId}`;
     this.#database.prepare(`INSERT INTO knowledge_write_requests(id,request_type,target_path,staged_path,result_hash,phase,created_at,updated_at,payload_json)
@@ -657,7 +700,15 @@ export class ImportStore {
         JSON.stringify({ paperId, versionId, summaryId, expectedHash: priorManifest?.markdown_hash ?? null }));
     let phase = (this.#database.prepare("SELECT phase FROM knowledge_write_requests WHERE id=?").get(writeId) as { phase: string }).phase;
     if (phase === "complete") return true;
-    if (phase === "conflicted" || phase === "failed") return false;
+    if (phase === "conflicted") return false;
+    if (phase === "failed") {
+      // A failed manifest intent never reached the vault; regenerate it from current metadata instead of
+      // blocking Summary activation for this Paper forever.
+      this.#database.prepare(`UPDATE knowledge_write_requests SET phase='reserved',result_hash=?,error_code=NULL,
+        updated_at=?,payload_json=? WHERE id=? AND phase='failed'`).run(hash, now,
+          JSON.stringify({ paperId, versionId, summaryId, expectedHash: priorManifest?.markdown_hash ?? null }), writeId);
+      phase = "reserved";
+    }
     if (phase === "reserved") {
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(`${target}.staged`, markdown, "utf8");
@@ -687,8 +738,13 @@ export class ImportStore {
     const targetPath = this.#knowledgePath(row.target_path);
     const stagedPath = this.#knowledgePath(row.staged_path);
     if (row.phase === "staged") {
-      if (existsSync(targetPath)) {
-        const actualHash = createHash("sha256").update(readFileSync(targetPath)).digest("hex");
+      const actualHash = existsSync(targetPath) ? createHash("sha256").update(readFileSync(targetPath)).digest("hex") : null;
+      if (actualHash !== row.result_hash && !existsSync(stagedPath)) {
+        this.#database.prepare("UPDATE knowledge_write_requests SET phase='failed',error_code='staged-file-missing',updated_at=? WHERE id=?")
+          .run(new Date().toISOString(), writeId);
+        return;
+      }
+      if (actualHash !== null) {
         const { paperId, expectedHash } = JSON.parse(row.payload_json) as { paperId: string; expectedHash?: string | null };
         if (actualHash !== row.result_hash && actualHash !== expectedHash) {
           this.#createWriteConflict(writeId, paperId, row.target_path, row.result_hash, actualHash);
@@ -1288,7 +1344,8 @@ export class ImportStore {
       evidenceSensitiveEdit ? 1 : 0, reviewInput.duplicateAcknowledged ? 1 : 0,
       liveDuplicateIds.length > 0 ? 1 : 0, JSON.stringify(liveDuplicateIds),
       JSON.stringify(reviewInput.evidenceReviewed ? candidate.receiptIds : []), this.#now().toISOString(), proposalId);
-    const write = this.#knowledgeWriter.commitTakeaway({ paperId: proposal.paper_id, paperTitle: paper.title,
+    const write = this.#knowledgeWriter.commitTakeaway({ paperId: proposal.paper_id,
+      paperDirectory: this.#paperDirectory(proposal.paper_id, paper.title),
       proposalId, idempotencyKey, action, title: candidate.title, kind: payload.kind, claim: candidate.claim,
       epistemicStatus: candidate.epistemicStatus, evidenceRationale: candidate.evidenceRationale,
       caveat: candidate.caveat, receiptIds: candidate.receiptIds, contractVersion: payload.contractVersion,
@@ -1337,8 +1394,7 @@ export class ImportStore {
       title: metadata.title, authors: metadata.authors, year: metadata.year, version,
       versionId: payload.candidateVersionId, versionLabel: candidate.source_version, sourceType: "arxiv",
       sourceUrl: candidate.source_url, starred: false };
-    const slug = metadata.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "paper";
-    const relativePath = join("library", "papers", slug, `summary-${candidate.source_version}-r1.md`);
+    const relativePath = join(this.#paperDirectory(paperId, metadata.title), `summary-${candidate.source_version}-r1.md`);
     const markdown = renderSummary({ summaryId: candidate.summary_id, paper, versionId: payload.candidateVersionId,
       extractionId: candidate.extraction_run_id, agentRunId: candidate.agent_run_id, skillHash: candidate.skill_content_hash,
       result: structured, date: now.slice(0, 10) });
@@ -1787,6 +1843,8 @@ export class ImportStore {
     const schemaVersion = (this.#database.prepare("SELECT max(version) version FROM schema_migrations").get() as { version: number }).version;
     const interruptedJobs = (this.#database.prepare("SELECT count(*) count FROM job_runs WHERE state='interrupted'").get() as { count: number }).count;
     const openWrites = (this.#database.prepare("SELECT count(*) count FROM knowledge_write_requests WHERE phase NOT IN ('complete','failed','conflicted')").get() as { count: number }).count;
+    const recoveryBlockedWrites = this.#database.prepare(`SELECT id FROM knowledge_write_requests
+      WHERE error_code='recovery-error' AND phase NOT IN ('complete','failed','conflicted') ORDER BY id`).pluck().all() as string[];
     const pendingIndex = (this.#database.prepare("SELECT count(*) count FROM index_outbox WHERE state='pending'").get() as { count: number }).count;
     const artifactGaps = (this.#database.prepare("SELECT storage_ref,retention_class FROM artifacts").all() as
       Array<{ storage_ref: string; retention_class: string }>).filter((row) => !existsSync(join(this.#artifactRoot, row.storage_ref)));
@@ -1796,10 +1854,11 @@ export class ImportStore {
       ...(this.#database.prepare("SELECT markdown_path FROM summary_revisions").all() as Array<{ markdown_path: string }>),
       ...(this.#database.prepare("SELECT markdown_path FROM takeaway_revisions").all() as Array<{ markdown_path: string }>),
     ].filter((row) => !existsSync(join(this.#knowledgeRoot, row.markdown_path))).map((row) => row.markdown_path);
-    return { schemaVersion, integrity, foreignKeyViolations: foreignKeys, interruptedJobs, openWrites, pendingIndex,
-      missingArtifacts, missingRebuildableArtifacts, missingMarkdown,
+    return { schemaVersion, integrity, foreignKeyViolations: foreignKeys, interruptedJobs, openWrites, recoveryBlockedWrites,
+      pendingIndex, missingArtifacts, missingRebuildableArtifacts, missingMarkdown,
       unwritablePaths: access.unwritablePaths,
-      healthy: access.writable && integrity.every((value) => value === "ok") && foreignKeys.length === 0 && missingArtifacts.length === 0 && missingMarkdown.length === 0 };
+      healthy: access.writable && integrity.every((value) => value === "ok") && foreignKeys.length === 0 &&
+        missingArtifacts.length === 0 && missingMarkdown.length === 0 && recoveryBlockedWrites.length === 0 };
   }
 
   #recordAgentRun(taskKind: AgentTaskKind, paperId: string | null, contextSnapshotId: string | null,
@@ -1955,7 +2014,14 @@ export class ImportStore {
     const now = new Date().toISOString();
     const author = input.resolved.authors[0]!.trim().split(/\s+/).at(-1)!.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
     const titleSlug = input.resolved.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").split("-").slice(0, 6).join("-");
-    const paperId = `paper:${author}:${input.resolved.year}:${titleSlug}`;
+    const readablePaperId = `paper:${author}:${input.resolved.year}:${titleSlug}`;
+    // The readable id is only a label: the arXiv identity decides which Paper this is. Two different
+    // arXiv papers whose labels collide must never be merged into one Paper.
+    const identityPaperId = this.#database.prepare(`SELECT paper_id FROM paper_external_identities
+      WHERE identity_type='arxiv' AND normalized_value=?`).pluck().get(input.resolved.arxivId) as string | undefined;
+    const readableTaken = Boolean(this.#database.prepare("SELECT 1 FROM papers WHERE id=?").get(readablePaperId));
+    const paperId = identityPaperId ?? (readableTaken
+      ? `${readablePaperId}-arxiv-${input.resolved.arxivId.toLowerCase().replace(/[^a-z0-9]+/g, "-")}` : readablePaperId);
     const versionId = `paper-version:${paperId}:arxiv:v${input.version}`;
     return this.#database.transaction(() => {
       this.#database.prepare(`INSERT INTO papers
@@ -2051,7 +2117,8 @@ export class ImportStore {
             currentVersion: existingIdentity!.current_version_id, candidateVersionId: versionId,
             latestVersion: input.prepared.sourceVersion, contentHash: input.prepared.contentHash }), now);
       const importId = input.importRequestId ?? `import:${randomUUID()}`;
-      const frozenInput = JSON.stringify({ canonicalUrl: input.prepared.canonicalUrl, contentHash: input.prepared.contentHash, versionId, artifactId });
+      const frozenInput = JSON.stringify({ canonicalUrl: input.prepared.canonicalUrl, contentHash: input.prepared.contentHash, versionId, artifactId,
+        ...(changedAtSameUrl ? { versionProposal: true } : {}) });
       if (input.importRequestId) this.#database.prepare(`UPDATE import_requests SET normalized_input=?,resolution_status='resolved',
         resolved_paper_id=?,error_code=NULL,error_detail=NULL,completed_at=?,reference_kind='direct-pdf',frozen_input_json=? WHERE id=?`)
         .run(input.prepared.sourceIdentity, paperId, now, frozenInput, importId);
@@ -2107,16 +2174,32 @@ export class ImportStore {
     return { id: importRequestId, paperId, status: "resolved" };
   }
 
-  beginDirectSourceJob(importRequestId: string, sourceIdentity: string): ImportJobHandle {
-    const id = `job:${randomUUID()}`;
-    const now = this.#now().toISOString();
-    this.#database.prepare(`INSERT INTO job_runs(id,job_type,import_request_id,state,progress,idempotency_key,input_json,output_json,queued_at,started_at,heartbeat_at)
-      VALUES (?,'paper-import',?,'running',0.05,?,?,'{}',?,?,?)`).run(id, importRequestId, `paper-import:${importRequestId}`,
-        JSON.stringify({ sourceType: "direct-pdf", sourceIdentity }), now, now, now);
-    return { id, attempt: 1, state: "running" };
+  beginDirectSourceImport(originalInput: string, sourceIdentity: string) {
+    return this.#database.transaction(() => {
+      const importRequest = this.beginImport({ originalInput, normalizedInput: sourceIdentity, referenceKind: "direct-pdf" });
+      const id = `job:${randomUUID()}`;
+      const now = this.#now().toISOString();
+      this.#database.prepare(`INSERT INTO job_runs(id,job_type,import_request_id,state,progress,idempotency_key,input_json,output_json,queued_at,started_at,heartbeat_at)
+        VALUES (?,'paper-import',?,'running',0.05,?,?,?,?,?,?)`).run(id, importRequest.id, `paper-import:${importRequest.id}`,
+          JSON.stringify({ sourceType: "direct-pdf", sourceIdentity }), initialDirectSourceOutput, now, now, now);
+      const job: ImportJobHandle = { id, attempt: 1, state: "running" };
+      return { importRequest, job };
+    })();
   }
 
-  failImport(id: string, input: { code: string; detail: string; downloaded?: DownloadedPdf; jobId?: string }): { id: string; status: "failed" } {
+  updateImportActivity(jobId: string, activity: ImportActivity): void {
+    const now = this.#now().toISOString();
+    this.#database.transaction(() => {
+      const job = this.#database.prepare(`UPDATE job_runs SET output_json=json_set(output_json,'$.activity',json(?)),heartbeat_at=?
+        WHERE id=? AND job_type='paper-import' AND state='running' RETURNING import_request_id, progress`)
+        .get(JSON.stringify(activity), now, jobId) as { import_request_id: string; progress: number } | undefined;
+      if (job) this.#event(job.import_request_id, "job-progress",
+        { jobId, jobType: "paper-import", state: "running", progress: job.progress, activity });
+    })();
+  }
+
+  failImport(id: string, input: { code: string; detail: string; downloaded?: DownloadedPdf; jobId?: string;
+    stage?: ImportStage; interrupted?: boolean }): { id: string; status: "failed" } {
     const now = this.#now().toISOString();
     let frozenInput: string | null = null;
     if (input.downloaded) {
@@ -2136,11 +2219,17 @@ export class ImportStore {
       this.#rememberVerifiedPdf(artifactId, absolutePdf, input.downloaded.contentHash, input.downloaded.bytes);
       frozenInput = JSON.stringify({ canonicalUrl: input.downloaded.canonicalUrl, contentHash: input.downloaded.contentHash, artifactId });
     }
-    this.#database.prepare(`UPDATE import_requests SET resolution_status='failed',error_code=?,error_detail=?,completed_at=?,
-      frozen_input_json=COALESCE(?,frozen_input_json) WHERE id=?`).run(input.code, input.detail, now, frozenInput, id);
-    if (input.jobId) this.#database.prepare(`UPDATE job_runs SET state='failed',error_json=?,completed_at=?,heartbeat_at=? WHERE id=?`)
-      .run(JSON.stringify({ code: input.code, message: input.detail, stage: input.code === "paper-metadata-incomplete" ? "pdf-extraction" : "pdf-download",
-        retryable: true, action: "retry" }), now, now, input.jobId);
+    this.#database.transaction(() => {
+      this.#database.prepare(`UPDATE import_requests SET resolution_status='failed',error_code=?,error_detail=?,completed_at=?,
+        frozen_input_json=COALESCE(?,frozen_input_json) WHERE id=?`).run(input.code, input.detail, now, frozenInput, id);
+      if (input.jobId) {
+        const state = input.interrupted ? "interrupted" : "failed";
+        const error: ImportJobError = { code: input.code, message: input.detail, stage: input.stage ?? "pdf-download", retryable: true, action: "retry" };
+        const job = this.#database.prepare(`UPDATE job_runs SET state=?,error_json=?,completed_at=?,heartbeat_at=?
+          WHERE id=? RETURNING progress`).get(state, JSON.stringify(error), now, now, input.jobId) as { progress: number };
+        this.#event(id, "job-progress", { jobId: input.jobId, jobType: "paper-import", state, progress: job.progress, error });
+      }
+    })();
     return { id, status: "failed" };
   }
 
@@ -2237,20 +2326,20 @@ export class ImportStore {
   }
 
   retryDirectSourceJob(jobId: string, idempotencyKey: string): { ok: true; replayed: boolean; job: ImportJobHandle;
-    importRequestId: string; originalInput: string; sourceIdentity: string; downloaded?: DownloadedPdf } |
+    importRequestId: string; originalInput: string; sourceIdentity: string } |
     { ok: false; code: "job-not-found" | "job-not-retryable" | "job-already-active" | "idempotency-key-conflict" } {
-    const row = this.#database.prepare(`SELECT j.state,j.import_request_id,j.attempt,i.original_input,i.normalized_input,i.frozen_input_json
+    const row = this.#database.prepare(`SELECT j.state,j.import_request_id,i.original_input,i.normalized_input
       FROM job_runs j JOIN import_requests i ON i.id=j.import_request_id WHERE j.id=? AND j.paper_id IS NULL`).get(jobId) as
-      { state: string; import_request_id: string; attempt: number; original_input: string; normalized_input: string;
-        frozen_input_json: string | null } | undefined;
+      { state: string; import_request_id: string; original_input: string; normalized_input: string } | undefined;
     if (!row) return { ok: false, code: "job-not-found" };
     const replay = this.#database.prepare("SELECT id,attempt,state,import_request_id FROM job_runs WHERE idempotency_key=?").get(idempotencyKey) as
       { id: string; attempt: number; state: string; import_request_id: string } | undefined;
     if (replay && replay.import_request_id !== row.import_request_id) return { ok: false, code: "idempotency-key-conflict" };
-    const downloaded = this.#frozenDownload(row.frozen_input_json);
     if (replay) return { ok: true, replayed: true, job: { id: replay.id, attempt: replay.attempt, state: requireImportJobState(replay.state) },
-      importRequestId: row.import_request_id, originalInput: row.original_input, sourceIdentity: row.normalized_input, ...(downloaded ? { downloaded } : {}) };
+      importRequestId: row.import_request_id, originalInput: row.original_input, sourceIdentity: row.normalized_input };
     if (!["failed", "interrupted"].includes(row.state)) return { ok: false, code: row.state === "running" ? "job-already-active" : "job-not-retryable" };
+    const resolved = this.#database.prepare("SELECT 1 FROM import_requests WHERE id=? AND resolution_status='resolved'").get(row.import_request_id);
+    if (resolved) return { ok: false, code: "job-not-retryable" };
     const active = this.#database.prepare("SELECT 1 FROM job_runs WHERE import_request_id=? AND state IN ('queued','running') LIMIT 1").get(row.import_request_id);
     if (active) return { ok: false, code: "job-already-active" };
     const retryId = `job:${randomUUID()}`;
@@ -2259,18 +2348,20 @@ export class ImportStore {
     const now = this.#now().toISOString();
     this.#database.transaction(() => {
       this.#database.prepare(`INSERT INTO job_runs(id,job_type,import_request_id,state,progress,attempt,idempotency_key,input_json,output_json,queued_at,started_at,heartbeat_at)
-        VALUES (?,'paper-import',?,'running',0.05,?,?,?,'{}',?,?,?)`).run(retryId, row.import_request_id, attempt, idempotencyKey,
-          JSON.stringify({ sourceType: "direct-pdf", sourceIdentity: row.normalized_input }), now, now, now);
+        VALUES (?,'paper-import',?,'running',0.05,?,?,?,?,?,?,?)`).run(retryId, row.import_request_id, attempt, idempotencyKey,
+          JSON.stringify({ sourceType: "direct-pdf", sourceIdentity: row.normalized_input }), initialDirectSourceOutput, now, now, now);
       this.#database.prepare(`UPDATE import_requests SET resolution_status='pending',error_code=NULL,error_detail=NULL,completed_at=NULL
         WHERE id=?`).run(row.import_request_id);
     })();
     return { ok: true, replayed: false, job: { id: retryId, attempt, state: "running" }, importRequestId: row.import_request_id,
-      originalInput: row.original_input, sourceIdentity: row.normalized_input, ...(downloaded ? { downloaded } : {}) };
+      originalInput: row.original_input, sourceIdentity: row.normalized_input };
   }
 
-  #frozenDownload(frozenInput: string | null): DownloadedPdf | undefined {
-    if (!frozenInput) return undefined;
-    const frozen = JSON.parse(frozenInput) as { canonicalUrl?: string; contentHash?: string; artifactId?: string };
+  getFrozenDirectSourceDownload(importId: string): DownloadedPdf | undefined {
+    const request = this.#database.prepare("SELECT frozen_input_json FROM import_requests WHERE id=?").get(importId) as
+      { frozen_input_json: string | null } | undefined;
+    if (!request?.frozen_input_json) return undefined;
+    const frozen = JSON.parse(request.frozen_input_json) as { canonicalUrl?: string; contentHash?: string; artifactId?: string };
     if (!frozen.canonicalUrl || !frozen.contentHash || !frozen.artifactId || !this.#artifactIsValid(frozen.artifactId)) return undefined;
     const artifact = this.#database.prepare("SELECT storage_ref,media_type,byte_size FROM artifacts WHERE id=?").get(frozen.artifactId) as
       { storage_ref: string; media_type: string; byte_size: number };
@@ -2279,16 +2370,21 @@ export class ImportStore {
   }
 
   getImport(id: string): ImportStatus | null {
-    const row = this.#database.prepare(`SELECT id,resolved_paper_id,resolution_status,error_code,error_detail
+    const row = this.#database.prepare(`SELECT id,resolved_paper_id,resolution_status,error_code,error_detail,
+      json_extract(frozen_input_json,'$.versionProposal') AS version_proposal
       FROM import_requests WHERE id=?`).get(id) as
-      { id: string; resolved_paper_id: string | null; resolution_status: string; error_code: string | null; error_detail: string | null } | undefined;
+      { id: string; resolved_paper_id: string | null; resolution_status: string; error_code: string | null; error_detail: string | null;
+        version_proposal: number | null } | undefined;
     if (!row) return null;
-    const jobs = this.#database.prepare(`SELECT id,job_type,state,progress,attempt,error_json FROM job_runs WHERE import_request_id=? ORDER BY attempt,queued_at,id`).all(id) as
-      Array<{ id: string; job_type: string; state: string; progress: number; attempt: number; error_json: string | null }>;
+    const jobs = this.#database.prepare(`SELECT id,job_type,state,progress,attempt,error_json,json_extract(output_json,'$.activity') AS activity
+      FROM job_runs WHERE import_request_id=? ORDER BY attempt,queued_at,id`).all(id) as
+      Array<{ id: string; job_type: string; state: string; progress: number; attempt: number; error_json: string | null; activity: string | null }>;
     return { importRequest: { id: row.id, paperId: row.resolved_paper_id, resolutionStatus: row.resolution_status,
       error: row.error_code && row.error_detail ? { code: row.error_code, detail: row.error_detail } : null },
       jobs: jobs.map((job) => ({ id: job.id, jobType: job.job_type, state: requireImportJobState(job.state), progress: job.progress,
-        attempt: job.attempt, error: parseStoredImportError(job.error_json) })) };
+        attempt: job.attempt, error: parseStoredImportError(job.error_json),
+        ...(job.activity ? { activity: JSON.parse(job.activity) as ImportActivity } : {}) })),
+      ...(row.version_proposal ? { versionProposal: true } : {}) };
   }
 
   listEvents(scope: string, afterId: number): Array<{ id: number; type: string; data: unknown }> {
@@ -2576,6 +2672,11 @@ export class ImportStore {
 
   abandonPaperOrganizationBackfill(campaignId: string) {
     return this.#paperTaxonomy.abandonBackfill(campaignId);
+  }
+
+  correctPaperMetadata(paperId: string, metadata: { title: string; authors: string[]; year: number },
+    idempotencyKey: string): { paperId: string; title: string; authors: string[]; year: number } {
+    return this.#paperOrganization.correctPaperMetadata(paperId, metadata, idempotencyKey);
   }
 
   rebuildPaperCatalog(): { count: number; rebuiltAt: string; blocked?: boolean } {

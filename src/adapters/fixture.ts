@@ -3,8 +3,9 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-async function buildFixturePdf(attachmentBytes = 0): Promise<Uint8Array> {
+async function buildFixturePdf(attachmentBytes = 0, title?: string): Promise<Uint8Array> {
   const pdf = await PDFDocument.create();
+  if (title) pdf.setTitle(title);
   const fixtureDate = new Date("2024-01-01T00:00:00.000Z");
   pdf.setCreationDate(fixtureDate);
   pdf.setModificationDate(fixtureDate);
@@ -37,8 +38,8 @@ async function buildFixturePdf(attachmentBytes = 0): Promise<Uint8Array> {
   return pdf.save();
 }
 
-export async function createFixturePdf(): Promise<Uint8Array> {
-  return buildFixturePdf();
+export async function createFixturePdf(title?: string): Promise<Uint8Array> {
+  return buildFixturePdf(0, title);
 }
 
 export async function createLargeFixturePdf(): Promise<Uint8Array> {

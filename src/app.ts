@@ -35,6 +35,7 @@ import { sendPdfArtifact } from "./pdf-http-response.js";
 import type { PdfLinearizationTool } from "./storage/pdf-delivery-optimizer.js";
 import type { KnowledgeAnswerRunner } from "./agent/knowledge-answer.js";
 import { KnowledgeConversationCoordinator } from "./storage/knowledge-conversation.js";
+import { reportBackgroundFailure, reportRequestFailure } from "./background-failure.js";
 
 export type ResolvedPaper = {
   arxivId: string;
@@ -120,13 +121,27 @@ export async function createApp(options: CreateAppOptions): Promise<FastifyInsta
     throw new Error("agent-message-timeout-invalid");
   }
   const app = Fastify({ logger: false, routerOptions: { maxParamLength: 1024 } });
+  app.setErrorHandler((error: { statusCode?: unknown; code?: unknown; name?: unknown; message?: unknown },
+    request, reply) => {
+    const statusCode = typeof error.statusCode === "number" && error.statusCode >= 400 && error.statusCode < 600
+      ? error.statusCode : 500;
+    if (statusCode >= 500) {
+      // Unexpected failures are logged server-side; LAN clients only receive a stable code, not paths or stacks.
+      reportRequestFailure(request.method, request.url, error);
+      return reply.code(statusCode).send({ statusCode, code: "internal-error" });
+    }
+    return reply.code(statusCode).send({ statusCode, code: typeof error.code === "string" ? error.code : "request-invalid",
+      error: typeof error.name === "string" ? error.name : "Error", message: String(error.message ?? "") });
+  });
   const now = options.clock ? () => options.clock!.now() : undefined;
   const backgroundTasks = new Set<Promise<void>>();
+  const directSourceControllers = new Set<AbortController>();
   const store = ImportStore.open(options.storageLayout, options.knowledgeWriteFailurePoint ?? null, now, {
     ...(options.repositoryAdapter ? { adapter: options.repositoryAdapter } : {}),
     schedule(task) {
       backgroundTasks.add(task);
-      void task.finally(() => backgroundTasks.delete(task));
+      void task.catch((error) => reportBackgroundFailure("background-task", error))
+        .finally(() => backgroundTasks.delete(task));
     },
     ...(options.agentExecutionMetadata ? { agentExecutionMetadata: options.agentExecutionMetadata } : {}),
     ...(options.pdfOptimization ? { pdfOptimization: options.pdfOptimization } : {}),
@@ -190,6 +205,9 @@ export async function createApp(options: CreateAppOptions): Promise<FastifyInsta
     ...(options.agentMessageTimeoutMs !== undefined ? { agentMessageTimeoutMs: options.agentMessageTimeoutMs } : {}),
     entryResolverMode: options.entryResolverMode ?? "enabled",
   };
+  app.addHook("preClose", async () => {
+    for (const controller of directSourceControllers) controller.abort(new Error("application-closing"));
+  });
   app.addHook("onClose", async () => {
     for (const controller of chatControllers) controller.abort(new Error("application-closing"));
     await Promise.allSettled(backgroundTasks);
@@ -298,11 +316,91 @@ export async function createApp(options: CreateAppOptions): Promise<FastifyInsta
           ...(execution.candidateProposalId ? { candidateProposalId: execution.candidateProposalId } : {}),
           ...(options.codexRunner?.runVersionDiff ? { runVersionDiff: (context: import("./storage/import-store.js").VersionDiffContext) =>
             options.codexRunner!.runVersionDiff!(context) } : {}),
-          onStage(nextStage) { stage = nextStage; },
+          onStage(nextStage) {
+            stage = nextStage;
+            if (execution.paper.sourceType === "direct-pdf") store.updateImportActivity(execution.job.id, { stage });
+          },
           runSummary: (context) => options.codexRunner!.runSummary(context) });
         store.finishImport(execution.job.id);
       } catch (error) { store.finishImport(execution.job.id, error, stage); }
-    }).finally(() => backgroundTasks.delete(task));
+    }).catch((error) => reportBackgroundFailure("paper-import", error))
+      .finally(() => backgroundTasks.delete(task));
+    backgroundTasks.add(task);
+  };
+
+  const startDirectSourceImport = (source: NonNullable<CreateAppOptions["directPdfSource"]>, input: {
+    importRequestId: string; jobId: string; originalInput: string; sourceIdentity: string; retry?: boolean;
+  }) => {
+    const controller = new AbortController();
+    directSourceControllers.add(controller);
+    const failStorage = (error: unknown) => {
+      reportBackgroundFailure("direct-pdf-storage", error);
+      store.failImport(input.importRequestId, { code: "pdf-storage-failed", detail: "无法保存论文 PDF，请检查数据目录后重试。",
+        jobId: input.jobId, stage: "pdf-storage" });
+    };
+    const task = new Promise<void>((resolve) => setImmediate(resolve)).then(async () => {
+      let stage: ImportStage = "pdf-download";
+      let lastByteReport = -Infinity;
+      let prepared: PreparedDirectPdfImport;
+      try {
+        controller.signal.throwIfAborted();
+        const reference = parsePaperImportReference(input.sourceIdentity);
+        if (reference?.kind !== "direct-pdf") throw new PaperSourceError("unsafe-source-url");
+        const onMetadata = () => {
+          stage = "pdf-extraction";
+          store.updateImportActivity(input.jobId, { stage });
+        };
+        const downloaded = input.retry && source.prepareDownloaded ? store.getFrozenDirectSourceDownload(input.importRequestId) : undefined;
+        if (downloaded && source.prepareDownloaded) {
+          onMetadata();
+          prepared = await source.prepareDownloaded(reference, downloaded);
+        } else {
+          prepared = await source.prepare(reference, {
+            signal: controller.signal,
+            onMetadata,
+            onDownloadProgress(progress) {
+              if (progress.receivedBytes === 0) lastByteReport = -Infinity;
+              const now = performance.now();
+              // Persist the first bytes and sample the remaining chunks to bound SQLite and SSE traffic.
+              if (progress.receivedBytes !== 0) {
+                if (now - lastByteReport < 1_000) return;
+                lastByteReport = now;
+              }
+              store.updateImportActivity(input.jobId, { stage: "pdf-download", ...progress });
+            },
+          });
+        }
+        controller.signal.throwIfAborted();
+      } catch (error) {
+        if (controller.signal.aborted) {
+          store.failImport(input.importRequestId, { code: "process-interrupted", detail: "导入因服务停止而中断，请重试。",
+            jobId: input.jobId, stage, interrupted: true });
+        } else {
+          const failure = classifyDirectPdfError(error);
+          try {
+            store.failImport(input.importRequestId, { ...failure, jobId: input.jobId,
+              stage: failure.downloaded ? "pdf-extraction" : stage });
+          } catch (storageError) {
+            if (!failure.downloaded) throw storageError;
+            failStorage(storageError);
+          }
+        }
+        return;
+      }
+      let result: ReturnType<ImportStore["importDirectPdf"]>;
+      try {
+        store.updateImportActivity(input.jobId, { stage: "pdf-storage" });
+        result = store.importDirectPdf({ originalInput: input.originalInput, prepared, processing: Boolean(options.codexRunner),
+          importRequestId: input.importRequestId, sourceJobId: input.jobId });
+      } catch (error) {
+        failStorage(error);
+        return;
+      }
+      if (result.job.state === "running") startImport({ ...result, version: 1, pdfBytes: prepared.bytes });
+    }).catch((error) => reportBackgroundFailure("direct-pdf-import", error)).finally(() => {
+      directSourceControllers.delete(controller);
+      backgroundTasks.delete(task);
+    });
     backgroundTasks.add(task);
   };
 
@@ -322,30 +420,19 @@ export async function createApp(options: CreateAppOptions): Promise<FastifyInsta
     }
     try { assertDataRootWritable(options.storageLayout); }
     catch (error) { return reply.code(503).send({ code: "data-root-not-writable", detail: (error as Error).message }); }
-    const pendingImport = store.beginImport({ originalInput: submitted,
-      normalizedInput: reference.kind === "direct-pdf" ? reference.normalizedUrl : reference.arxivId, referenceKind: reference.kind });
-
     if (reference.kind === "direct-pdf") {
-      const sourceJob = store.beginDirectSourceJob(pendingImport.id, reference.normalizedUrl);
+      const accepted = store.beginDirectSourceImport(submitted, reference.normalizedUrl);
       if (!options.directPdfSource) {
-        const importRequest = store.failImport(pendingImport.id, { code: "paper-source-unavailable", detail: "公开 PDF 导入器当前不可用。", jobId: sourceJob.id });
+        const importRequest = store.failImport(accepted.importRequest.id, { code: "paper-source-unavailable",
+          detail: "公开 PDF 导入器当前不可用。", jobId: accepted.job.id });
         return reply.code(503).send({ code: "paper-source-unavailable", importRequest });
       }
-      let prepared: PreparedDirectPdfImport;
-      try { prepared = await options.directPdfSource.prepare(reference); }
-      catch (error) {
-        const { code, detail, downloaded } = classifyDirectPdfError(error);
-        const importRequest = store.failImport(pendingImport.id, { code, detail, jobId: sourceJob.id, ...(downloaded ? { downloaded } : {}) });
-        return reply.code(code === "unsafe-source-url" || code === "paper-source-not-pdf" || code === "paper-metadata-incomplete" ? 422 : 503)
-          .send({ code, detail, importRequest, job: sourceJob });
-      }
-      const processing = Boolean(options.codexRunner);
-      const result = store.importDirectPdf({ originalInput: submitted, prepared, processing, importRequestId: pendingImport.id, sourceJobId: sourceJob.id });
-      if (processing && result.job.state === "running") startImport({ ...result, version: 1, pdfBytes: prepared.bytes });
-      return reply.code(202).send({ importRequest: result.importRequest, paper: result.paper,
-        ...(result.versionProposal ? { versionProposal: true } : {}) });
+      startDirectSourceImport(options.directPdfSource, { importRequestId: accepted.importRequest.id, jobId: accepted.job.id,
+        originalInput: submitted, sourceIdentity: reference.normalizedUrl });
+      return reply.code(202).send(accepted);
     }
 
+    const pendingImport = store.beginImport({ originalInput: submitted, normalizedInput: reference.arxivId, referenceKind: reference.kind });
     const existingArxiv = store.findFrozenArxiv(reference.arxivId);
     const frozen = reference.explicitVersion === null ? existingArxiv : null;
     let resolved: ResolvedPaper;
@@ -397,24 +484,12 @@ export async function createApp(options: CreateAppOptions): Promise<FastifyInsta
     if (typeof key !== "string" || !key) return reply.code(400).send({ code: "idempotency-key-required" });
     if (store.isPrePaperDirectImportJob(request.params.id)) {
       if (!options.directPdfSource) return reply.code(503).send({ code: "import-runner-unavailable" });
+      try { assertDataRootWritable(options.storageLayout); }
+      catch (error) { return reply.code(503).send({ code: "data-root-not-writable", detail: (error as Error).message }); }
       const retry = store.retryDirectSourceJob(request.params.id, key);
       if (!retry.ok) return reply.code(retry.code === "job-not-found" ? 404 : 409).send({ code: retry.code });
-      if (retry.replayed) return reply.code(202).send({ importRequest: { id: retry.importRequestId }, job: retry.job });
-      const reference = parsePaperImportReference(retry.sourceIdentity);
-      if (!reference || reference.kind !== "direct-pdf") return reply.code(409).send({ code: "job-not-retryable" });
-      try {
-        const prepared = retry.downloaded && options.directPdfSource.prepareDownloaded
-          ? await options.directPdfSource.prepareDownloaded(reference, retry.downloaded)
-          : await options.directPdfSource.prepare(reference);
-        const result = store.importDirectPdf({ originalInput: retry.originalInput, prepared, processing: Boolean(options.codexRunner),
-          importRequestId: retry.importRequestId, sourceJobId: retry.job.id });
-        if (options.codexRunner && result.job.state === "running") startImport({ ...result, version: 1, pdfBytes: prepared.bytes });
-        return reply.code(202).send({ importRequest: result.importRequest, paper: result.paper, job: result.job });
-      } catch (error) {
-        const { code, detail, downloaded } = classifyDirectPdfError(error);
-        const importRequest = store.failImport(retry.importRequestId, { code, detail, jobId: retry.job.id, ...(downloaded ? { downloaded } : {}) });
-        return reply.code(422).send({ code, detail, importRequest, job: retry.job });
-      }
+      if (!retry.replayed) startDirectSourceImport(options.directPdfSource, { ...retry, jobId: retry.job.id, retry: true });
+      return reply.code(202).send({ importRequest: { id: retry.importRequestId }, job: retry.job });
     }
     if (!options.codexRunner) return reply.code(503).send({ code: "import-runner-unavailable" });
     if (!options.paperSource.fetchPdf && !store.isDirectPdfImportJob(request.params.id)) {
@@ -887,53 +962,15 @@ export async function createApp(options: CreateAppOptions): Promise<FastifyInsta
     }
   });
 
-  app.post<{ Body: { evaluationId?: unknown } }>(
-    "/api/paper-organization/automation/policies",
-    async (request, reply) => {
-      if (typeof request.body?.evaluationId !== "string") {
-        return reply.code(400).send({ code: "alias-automation-evaluation-required" });
-      }
-      try {
-        return paperOrganizationAutoCoordinator.automation.createPolicy(request.body.evaluationId);
-      } catch (error) {
-        if (error instanceof PaperOrganizationStoreError) {
-          return reply.code(error.status).send({ code: error.code });
-        }
-        throw error;
-      }
-    },
-  );
+  app.post("/api/paper-organization/automation/enable", async () => {
+    const result = paperOrganizationAutoCoordinator.automation.enable();
+    paperOrganizationAutoCoordinator.wake();
+    return result;
+  });
 
-  app.post<{ Params: { id: string } }>(
-    "/api/paper-organization/automation/policies/:id/enable",
-    async (request, reply) => {
-      try {
-        const result = paperOrganizationAutoCoordinator.automation.enablePolicy(request.params.id);
-        paperOrganizationAutoCoordinator.wake();
-        return result;
-      } catch (error) {
-        if (error instanceof PaperOrganizationStoreError) {
-          return reply.code(error.status).send({ code: error.code });
-        }
-        throw error;
-      }
-    },
-  );
-
-  app.post<{ Params: { id: string }; Body: { reason?: unknown } }>(
-    "/api/paper-organization/automation/policies/:id/suspend",
-    async (request, reply) => {
-      try {
-        return paperOrganizationAutoCoordinator.automation.suspendPolicy(request.params.id,
-          typeof request.body?.reason === "string" ? request.body.reason : "owner-request");
-      } catch (error) {
-        if (error instanceof PaperOrganizationStoreError) {
-          return reply.code(error.status).send({ code: error.code });
-        }
-        throw error;
-      }
-    },
-  );
+  app.post<{ Body: { reason?: unknown } }>("/api/paper-organization/automation/suspend", async (request) =>
+    paperOrganizationAutoCoordinator.automation.suspend(
+      typeof request.body?.reason === "string" ? request.body.reason : "owner-request"));
 
   app.get<{ Querystring: { limit?: string } }>("/api/paper-organization/automation/events",
     async (request) => paperOrganizationAutoCoordinator.automation.listEvents(
@@ -1227,24 +1264,23 @@ export async function createApp(options: CreateAppOptions): Promise<FastifyInsta
   app.get<{ Params: { id: string } }>("/api/papers/:id", async (request, reply) => {
     const workspace = await store.getPaperWorkspace(request.params.id);
     if (!workspace) return reply.code(404).send({ code: "paper-not-found" });
-    const workspacePaper = (workspace as { paper: import("./storage/import-store.js").StoredPaper }).paper;
-    if (workspacePaper.sourceType !== "arxiv" || !workspacePaper.arxivId) {
-      return { ...(workspace as object), updateProposal: null };
-    }
-    const paper = store.findFrozenArxiv(workspacePaper.arxivId)!;
-    let updateProposal: unknown = null;
-    try { updateProposal = store.proposePaperUpdate(paper, await options.paperSource.resolve(workspacePaper.arxivId)); }
-    catch { /* Update checks never make a readable workspace unavailable. */ }
-    return { ...(workspace as object), updateProposal };
+    return workspace;
   });
 
+  const versionChecks = new Map<string, Promise<unknown>>();
   app.post<{ Params: { id: string } }>("/api/papers/:id/check-version", async (request, reply) => {
     const paper = store.listPapers().find((candidate) => candidate.id === request.params.id);
     if (!paper) return reply.code(404).send({ code: "paper-not-found" });
     if (paper.sourceType !== "arxiv" || !paper.arxivId) return reply.code(409).send({ code: "paper-version-check-unsupported" });
     try {
-      const proposal = store.proposePaperUpdate(paper, await options.paperSource.resolve(paper.arxivId));
-      return reply.code(200).send({ proposal });
+      let check = versionChecks.get(paper.id);
+      if (!check) {
+        check = options.paperSource.resolve(paper.arxivId)
+          .then((resolved) => store.proposePaperUpdate(paper, resolved))
+          .finally(() => versionChecks.delete(paper.id));
+        versionChecks.set(paper.id, check);
+      }
+      return reply.code(200).send({ proposal: await check });
     } catch (error) {
       const failure = classifyPaperResolutionError(error);
       return reply.code(failure.status).send({ code: failure.code, detail: failure.detail });

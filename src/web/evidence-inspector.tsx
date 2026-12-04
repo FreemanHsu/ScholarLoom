@@ -80,7 +80,7 @@ function TextEvidenceInspector({ evidence, onClose }: { evidence: EvidenceInspec
     : evidence.evidenceKind === "code" ? `${String(evidence.locator.path ?? evidence.workspacePath)}:${String(evidence.locator.lineStart ?? "?")}-${String(evidence.locator.lineEnd ?? "?")}`
       : evidence.workspacePath ?? "Frozen source";
   return <>
-    <InspectorHeader eyebrow="VERIFIED EVIDENCE" title={evidence.evidenceKind.toUpperCase()} onClose={onClose} />
+    <InspectorHeader eyebrow="已核验证据" title={evidence.evidenceKind.toUpperCase()} onClose={onClose} />
     <blockquote>{evidence.quote}</blockquote>
     <dl><dt>Source</dt><dd>{evidence.sourceId}</dd><dt>Revision</dt><dd>{evidence.sourceRevision ?? "固定内容 hash"}</dd>
       <dt>Locator</dt><dd><code>{locator}</code></dd><dt>Status</dt><dd>{evidence.verificationStatus}</dd></dl>
@@ -94,7 +94,7 @@ function VisualEvidenceInspector({ evidence, onClose, onIntegrityFailure }: { ev
   const page = evidence.page ?? evidence.locator.page ?? "?";
   const available = !imageFailed && evidence.verificationStatus === "verified" && evidence.imageUrl;
   return <>
-    <InspectorHeader eyebrow="VISUAL EVIDENCE" title={`Visual · p. ${String(page)}`} onClose={onClose} />
+    <InspectorHeader eyebrow="图像证据" title={`第 ${String(page)} 页`} onClose={onClose} />
     {available ? <figure className="visual-page"><img src={evidence.imageUrl!} alt={`Frozen PDF page ${String(page)}`}
       onError={() => { if (!imageFailed) { setImageFailed(true); onIntegrityFailure?.(); } }} />
       <figcaption>Frozen PDF page · SHA-256 {shortHash(evidence.imageHash)}</figcaption></figure>

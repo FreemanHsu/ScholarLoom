@@ -12,10 +12,6 @@ was sent.
   canonical Markdown template.
 - Existing durable `job_runs`, Evidence Receipt, recovery, and KnowledgeWriteRequest
   contracts.
-- Aggregate baseline: 19 Papers, 11 Takeaway Proposals, all 11 rejected, zero
-  confirmed Takeaways, and zero pending V1 Takeaway Proposals.
-- Aggregate successful Agentic Evidence answer latency: three recorded runs averaging
-  about 60 seconds; token usage was reported as unavailable.
 - Accepted PRD requirement that proactive non-interruptive Proposal discovery remains
   the primary path and explicit save remains auxiliary.
 

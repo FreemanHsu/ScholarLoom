@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 describe("Knowledge Question UI", () => {
-  const main = readFileSync(join(process.cwd(), "src", "web", "main.tsx"), "utf8");
-  const styles = readFileSync(join(process.cwd(), "src", "web", "styles.css"), "utf8");
+  const main = readFileSync(join(process.cwd(), "src", "web", "question-page.tsx"), "utf8");
+  const theme = readFileSync(join(process.cwd(), "src", "web", "theme.css"), "utf8");
 
   it("keeps a new conversation visually empty until the user submits", () => {
     expect(main).not.toContain("从一个具体问题开始");
@@ -14,7 +14,8 @@ describe("Knowledge Question UI", () => {
   });
 
   it("gives enabled Knowledge Question submit controls a pointer affordance", () => {
-    expect(styles).toContain(".entry-agent-primary button:not(:disabled){cursor:pointer}");
-    expect(styles).toContain(".knowledge-question-composer button:not(:disabled){cursor:pointer}");
+    expect(theme).toMatch(/\.button \{[^}]*cursor: pointer/);
+    expect(theme).toContain(".button:disabled { cursor: not-allowed;");
+    expect(main).toContain('<button className="button primary small" disabled={running || !props.question.trim()}>');
   });
 });

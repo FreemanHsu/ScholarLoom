@@ -5,6 +5,10 @@ export type RetryableImportJobState = Extract<ImportJobState, "failed" | "interr
 
 export type ImportStage = "pdf-download" | "pdf-storage" | "pdf-extraction" | "paper-summary" | "knowledge-write";
 
+export type ImportActivity =
+  | { stage: "pdf-download"; receivedBytes: number; totalBytes: number | null }
+  | { stage: Exclude<ImportStage, "pdf-download"> };
+
 export type ImportJobError = {
   code: string;
   message: string;

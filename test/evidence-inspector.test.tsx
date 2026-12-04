@@ -13,8 +13,8 @@ describe("Evidence inspector", () => {
       renderSettings: { scale: 2 }, imageHash: "b".repeat(64), imageUrl: "/api/evidence/receipt%3Avisual/image" }}
       onClose={() => undefined} />);
 
-    expect(html).toContain("VISUAL EVIDENCE");
-    expect(html).toContain("Visual · p. 1");
+    expect(html).toContain("图像证据");
+    expect(html).toContain("第 1 页");
     expect(html).toContain("The orange bar labelled B is tallest.");
     expect(html).toContain("/api/evidence/receipt%3Avisual/image");
     expect(html).toContain("6.1.200+1.0.2");
@@ -25,7 +25,7 @@ describe("Evidence inspector", () => {
       sourceId: "snapshot:1", sourceRevision: "abc123", workspacePath: "repositories/demo/src/main.ts",
       quote: "return grounded;", verificationStatus: "verified", locator: { path: "src/main.ts", lineStart: 8, lineEnd: 8 } }}
       onClose={() => undefined} />);
-    expect(html).toContain("VERIFIED EVIDENCE");
+    expect(html).toContain("已核验证据");
     expect(html).toContain("return grounded;");
     expect(html).toContain("src/main.ts");
     expect(html).not.toContain("Agent Activity");

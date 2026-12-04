@@ -154,6 +154,13 @@ Secondary 采用统一三问判据：
 Topic 页中的 “Representative papers” 是编辑精选，不是全部成员关系的第二事实源。
 完整成员关系只从 Paper manifests 的 `directions:` 派生。
 
+局域网共享实例没有登录，多个编辑者可能同时打开同一 Paper。浏览器保存时同时提交打开编辑器时的
+`expected` organization（aliases 与 directions，按集合比较）。如果它既不等于当前 Paper
+Markdown 的 organization，也不等于当前 projection，而且提交内容也不等于当前状态，服务端返回
+`409 paper-organization-stale`，不写入；浏览器重新载入最新内容，由编辑者确认后重新保存。
+同一 idempotency key 的重放和恢复不重复检查。Agent、merge 和 automation 等内部调用不带
+`expected`，继续按原有 proposal/hash 规则保护。
+
 ### 4.2 Proposal types
 
 新增两个业务 Proposal type，不增加第二个 generic discriminator column：
@@ -185,7 +192,7 @@ UI 提交后立即进入同一 application lifecycle，Proposal 只作为审计�
 
 “UI 分流，纪律不分流”是硬约束：
 
-- 轻量组织建议主要出现在 `/papers/organize` 和 Paper Workspace；
+- 轻量组织建议主要出现在审核收件箱（`/reviews?kind=organization`）和 Paper Workspace；
 - Review Center 可按类型查看这些 Proposal，但默认高风险知识队列和计数不被其淹没；
 - storage、ReviewDecision、idempotency、KWR 和恢复语义完全共用；
 - Paper card 分别显示 `pendingOrganizationCount` 与高风险 `pendingReviewCount`。
@@ -346,7 +353,9 @@ Vision Representation Learning · Video Generation
 
 ### 6.3 Organization workspace
 
-`/papers/organize` 负责低摩擦策展：
+低摩擦策展原先集中在 `/papers/organize`。Slice 019 起该页面拆分：方向创建与 Domain 维护在侧栏
+“新建研究方向”侧边面板，方向改名/合并在方向页，逐篇建议与 taxonomy bootstrap 在审核收件箱，
+批量处理在审核收件箱和论文库多选；旧 URL 重定向到 `/reviews?kind=organization`。职责不变：
 
 - 候选方向的创建、合并、改名和 Scope 编辑；
 - Paper assignment 与 Alias 建议；
@@ -385,18 +394,28 @@ Paper Summary 成为 active 后可启动独立 organization Job：
 Organization Job 失败不影响 Summary 阅读和 Paper Workspace。Retry 固定输入的
 Paper Version、Summary Revision、direction catalog hash、prompt/schema hash。
 
-### 7.3 Future calibration
+### 7.3 Calibrated auto-accept
 
-首发所有建议均需用户确认，不以模型 confidence 自动接受。ReviewDecision 反馈可以用于
-离线评估，但自动化必须另行通过质量门禁。
+首发所有建议均需用户确认。自动确认在 Slice 4A 以 alias-only policy 上线后，因为
+policy tuple（model、prompt hash、schema hash）每次变动都会清空校准样本，始终未能
+实际启用。2026-11 起改为按**建议类别**校准（`organization-auto-accept.v2`）：
 
-未来 auto-accept 即使启用也必须：
-
-- 只作用于新 Paper 的首次分类或明确白名单操作；
-- 永不改变 confirmed Primary；
-- 产生可审计 policy decision；
-- 可一键撤销；
-- 在方向 Scope 或分类 prompt 改变后重新校准。
+- 每条 Agent Proposal 按结构特征归入一个 predicate class：别名分为
+  “单一候选且出现在标题中 / 单一候选 / 多个候选”；Primary 分为
+  “首次分类无歧义 / 存在候选歧义 / 更改已确认方向”；Secondary 分为“单个 / 多个方向”。
+  类别由 payload 和 Paper 标题决定，不使用模型自报 confidence。
+- 校准样本来自用户自己的 ReviewDecision：每条终态的人工决定按类别记为
+  `accepted-unchanged`、`accepted-edited`、`rejected`；自动确认产生的决定不计入样本，
+  被撤销的自动确认记为 `reversed` 并计入反例。样本跨 prompt/schema/model 版本累积。
+- 一个类别只有在人工样本 ≥ 25 且“原样接受率”的 Wilson 95% 下界 ≥ 0.85 时才自动确认；
+  其他类别继续逐项人工确认。`primary:replace`（更改已确认 Primary）永不自动。
+- 只处理 scope 为 `all` 的运行（Summary 完成后的自动分析和历史回填）；用户单节
+  “重新生成”的结果始终人工确认。
+- 逐条仍需通过：applicability `ready`、未开始物化、无别名碰撞、rationale 完整、
+  未被撤销标记为 ineligible；10% 确定性 holdout 保留人工样本；每日上限 40 条。
+- 自动确认写入 `paper_organization_auto_events`，ReviewDecision 带 `automation` 元数据，
+  可在审核页“自动确认”面板一键撤销；撤销恢复该节原值并把 (paper, target) 标记为
+  ineligible，不再全局暂停。自动确认默认开启，面板提供全局暂停 / 恢复开关。
 
 ## 8. Topic rename and merge
 

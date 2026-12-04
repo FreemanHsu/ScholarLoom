@@ -12,6 +12,7 @@ import type { AgentExecutionMetadataProvider } from "../agent/agent-configuratio
 import type { StorageLayout } from "./layout.js";
 import { migrate } from "./migrations.js";
 import { SqliteCuratedKnowledgeReader, type CuratedSourceType } from "./curated-knowledge-reader.js";
+import { reportBackgroundFailure } from "../background-failure.js";
 
 const MAXIMUM_AUTOMATIC_RETRIES = 3;
 const RETRY_DELAYS_MS = [1_000, 3_000, 10_000] as const;
@@ -180,7 +181,7 @@ export class KnowledgeConversationCoordinator {
       conversationId: input.conversationId ?? null,
       question,
       signal: controller.signal,
-    })).finally(() => {
+    })).catch((error) => reportBackgroundFailure("knowledge-answer.run", error)).finally(() => {
       this.#controllers.delete(attemptId);
       this.#tasks.delete(task);
     });

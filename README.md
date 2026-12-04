@@ -1,33 +1,18 @@
 # ScholarLoom
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=node.js&logoColor=white)](package.json)
+[![Node.js](https://img.shields.io/badge/Node.js-22.13%2B-339933?logo=node.js&logoColor=white)](package.json)
 
-一个面向个人研究工作的 AI-native 论文阅读与知识沉淀系统。
+ScholarLoom 是一个本地优先的论文阅读工作台。导入一篇论文后，你可以把精读中的结论与原文并排核对，围绕固定版本的论文和代码继续讨论，再把确认过的认识存入自己的 Markdown 知识库。
 
-ScholarLoom 把论文导入、证据化阅读、持续讨论和长期知识组织连接成一个可追溯的闭环。它不仅保存聊天记录，还把经过确认的研究认识沉淀为可检索、可版本化的个人知识。
+![研究首页，含知识问答、最近阅读和后台任务](docs/assets/screenshots/research-home.png)
 
-> ScholarLoom 仍处于早期开发阶段，当前面向单用户、本地优先的研究工作流。数据格式、界面和 Agent 行为仍可能调整。
+## 从导入到复用
 
-![ScholarLoom 研究首页：知识检索、继续阅读和任务状态](docs/assets/screenshots/research-home.png)
-
-## 为什么是 ScholarLoom
-
-论文研究往往分散在 PDF 阅读器、聊天工具、GitHub 和笔记软件中。摘要与讨论难以核验，高价值结论停留在聊天历史里，随着材料增长，研究者也越来越依赖自己的短期记忆。
-
-ScholarLoom 的目标是让每个结论都能回到证据，让一次阅读产生的认识可以被后续检索、比较和修正。
-
-## 核心能力
-
-- **论文导入**：支持 arXiv 链接和公开 HTTPS PDF 直链，保留原始 PDF 与版本信息。
-- **证据化 Summary**：生成结构化论文精读，并把重要陈述连接到原文页码、章节或图表。
-- **原文对照阅读**：在 Paper Workspace 中浏览 Summary、PDF 和证据定位。
-- **持续讨论**：保存 Conversation、上下文快照、Agent attempt、引用和失败后的显式重试。
-- **知识问答**：由 Codex 按问题自主检索已整理知识，给出可继续追问、带证据边界的独立回答。
-- **可信引用**：回答引用经过路径、内容哈希、行号或 PDF 页面校验的冻结证据。
-- **知识沉淀**：从讨论中提出 Takeaway，由用户确认后写入长期知识，而不是静默污染知识库。
-- **论文组织**：按 Domain、Research Direction、Topic 和 Alias 组织论文并维护可审查的目录。
-- **代码关联**：手动关联 GitHub 仓库并固定 commit；系统不会自动执行论文代码。
+1. **导入论文。** 从侧栏提交 arXiv 链接或公开 HTTPS PDF 直链。直链在后台下载，关闭弹窗后仍可查看进度或重试。
+2. **核对原文。** 打开论文工作区，在精读中点击证据定位到 PDF 对应页。关联 GitHub 仓库后，可将固定 commit 的代码纳入讨论。
+3. **保存认识。** 论文讨论保留创建时的证据快照。你可以审核 Takeaway 候选，把确认的结论写入 Markdown。
+4. **整理和检索。** 在论文库按研究方向浏览，在审核收件箱处理别名、方向和版本建议。整理建议积累足够的人工审核记录后可按类别自动确认，支持暂停和撤销。按 ⌘K 或 Ctrl+K 查找论文、方向和命令，或进入知识问答检索已整理的材料。
 
 ## 界面预览
 
@@ -45,11 +30,11 @@ Paper Workspace 把结构化 Summary、Evidence Anchor 和固定版本 PDF 放�
 
 ### 冻结上下文与证据化讨论
 
-每个 Conversation 冻结创建时的论文、Summary 与代码快照。回答展示经过校验的 Evidence Receipt，并可提出需要用户确认的 Takeaway。
+每个 Conversation 冻结创建时的论文、Summary 与代码快照。回答展示经过校验的证据引用。讨论面板与精读并排显示，可以直接对照提问。
 
-![ScholarLoom Discussion：冻结上下文、证据引用和 Takeaway Proposal](docs/assets/screenshots/paper-discussion.png)
+![ScholarLoom Discussion：精读与论文讨论面板](docs/assets/screenshots/paper-discussion.png)
 
-以上截图来自当前本地部署，界面可能随项目演进而调整。
+以上截图取自运行中的 ScholarLoom 实例。
 
 ## 工作方式
 
@@ -81,16 +66,21 @@ ScholarLoom 按职责划分本地数据：
 
 ### 环境要求
 
-- Node.js 22 或更高版本
+- Node.js 22.x（至少 22.13）或 24.x
 - Git
-- 已安装并登录的 [Codex CLI](https://github.com/openai/codex)
+- 已安装并登录的 [Codex CLI](https://github.com/openai/codex)，最低版本为 0.144.6，账号需要能使用项目配置的模型（见 [Agent 配置](src/agent/agent-configuration.ts)）
+
+PDF 图像证据渲染支持 macOS Seatbelt 和 Linux Codex native sandbox。
+Linux 还需要 Bash、`ps` 和允许 Codex 创建隔离 user namespace 的系统配置；
+部署时应运行应用的 capability 检查，不能通过关闭沙箱绕过失败。
 
 ### 安装与启动
 
 ```bash
 git clone https://github.com/FreemanHsu/ScholarLoom.git
 cd ScholarLoom
-npm install
+npm ci
+npm run build
 npm run data:init
 npm run migrate
 npm start
@@ -108,9 +98,21 @@ SCHOLARLOOM_DATA_ROOT=/path/to/new-data-root npm run migrate
 SCHOLARLOOM_DATA_ROOT=/path/to/new-data-root npm start
 ```
 
+### 从旧版本升级
+
+先停止服务，在原版本执行下方的备份与校验。更新代码后，在同一个数据根运行以下命令。已有数据根跳过初始化；自定义路径的用户须先设置原来的 `SCHOLARLOOM_DATA_ROOT`。
+
+```bash
+npm ci
+npm run build
+npm run migrate
+npm run diagnostics
+npm start
+```
+
 ## 当前范围
 
-当前版本聚焦“论文深度阅读与知识复用闭环”：导入论文、生成 Summary、核验原文、围绕冻结证据讨论、确认 Takeaway，并通过独立知识问答检索和复用已整理知识。
+Takeaway 自动提炼受质量发布开关控制。默认配置可以阅读和检索已确认的知识，自动生成新候选需要启用提炼功能。
 
 以下内容不在当前支持范围内：登录态或付费墙论文、本地文件上传、执行论文代码、完整学术搜索引擎，以及把未经确认的模型输出直接视为长期知识。
 
@@ -129,6 +131,8 @@ ScholarLoom 是本地优先应用，但不是完全离线应用。论文、代�
 
 arXiv 元数据与 PDF 获取默认 direct-first。`SCHOLARLOOM_PDF_PROXY` 只接受无凭据的 loopback HTTP proxy；未显式设置时，应用也可以继承满足相同安全约束的 `ALL_PROXY` 或 `all_proxy`。只有可重试的连接失败会触发 proxy fallback；HTTP 错误和 TLS 证书错误不会绕过 direct response。
 
+公开 PDF 直链在后台下载，总下载时限为 10 分钟，单文件上限为 100 MiB。提交后可以关闭弹窗，页面顶部会继续显示下载进度和处理阶段。下载失败后，可在导入弹窗查看原因并重试。
+
 当 arXiv 元数据 API 在重试后仍出现连接失败、超时或暂时性 HTTP 错误时，应用会额外尝试一次对应的 `arxiv.org/abs/` 摘要页。备用路径使用 citation 元数据和明确的版本链接，校验论文编号、标题、作者、年份和版本；字段不完整时导入失败，不猜测版本。摘要页请求同样受超时、大小限制及现有代理安全约束保护。API 的 404、TLS 证书错误和安全校验失败不会触发该备用路径。
 
 可选 PDF 优化需要预先安装 `qpdf`。原始文件始终保留在 `originals/`，优化失败时继续交付原文件，派生产物可以随时重建。
@@ -144,6 +148,17 @@ tailscale serve status
 
 不要使用 Tailscale Funnel，也不要把应用绑定到 `0.0.0.0`、普通 LAN 或 Tailscale interface 地址。
 
+### 局域网共享入口
+
+操作员明确选择局域网共享时，可由 Nginx 等反向代理监听指定 LAN 地址，并只允许可信私有网段访问；
+应用自身仍监听 loopback。代理应保留 PDF Range 请求，关闭 SSE response buffering，并将读取超时
+设为大于 20 秒的心跳间隔。此入口由服务器托管，不依赖访问设备上的临时 SSH 转发。
+
+当前是单用户共享实例，未提供每人独立的权限或数据空间。选择不设登录时，允许网段内的访问者
+可以查看和操作同一知识库、讨论与任务，并共用后台 Codex 额度。只有操作员明确接受这一共享范围时
+才启用该模式；Codex 凭据仍保存在专用 Linux 用户的私有目录中。
+访问决策见 [ADR 0017](docs/adr/0017-explicit-lan-sharing.md)。
+
 ## 数据备份与恢复
 
 创建快照前先停止 ScholarLoom：
@@ -157,6 +172,22 @@ npm run restore -- /path/to/new-snapshot /path/to/new-empty-data-root
 默认快照包含 `vault/`、`originals/`、SQLite Online Backup 和 SHA-256 manifest，不包含可重建的 `derived/`、`cache/`、`logs/` 与 `tmp/`。恢复操作永不覆盖现有数据根。
 
 ScholarLoom 当前不负责自动调度或远端传输。请将已验证的快照交给你选择的备份系统保存。
+
+### 修正 direct-PDF 论文的书目元数据
+
+公开 PDF 直链没有 arXiv 那样的权威元数据，标题和作者来自 PDF 内嵌字段与首页版式推断。
+早期推断可能把项目链接、目录标题或副标题当成作者。改进后的推断只影响新导入；已有论文用下面的命令
+从不可变的原始 PDF 重新推断并修正：
+
+```bash
+npm run data:paper-metadata                      # 只读预览：列出会变化的标题、作者和年份
+npm run data:paper-metadata -- --apply           # 停止服务后执行全部修正
+npm run data:paper-metadata -- --apply <paperId> # 只修正指定论文
+```
+
+预览可以在服务运行时执行；`--apply` 需要先停止服务，否则会拒绝运行。修正通过可恢复的 `paper-metadata`
+写入请求同时更新 `paper.md` 与 SQLite 中的运行副本；`paper.md` 被外部编辑过的论文会跳过并报告，
+arXiv 论文不受影响。执行前请先创建并校验快照。
 
 ### 论文升版后的审核误报
 
@@ -187,13 +218,20 @@ npm run build
 git diff --check
 ```
 
-涉及 PDF 浏览器行为时，额外运行：
+浏览器回归使用 Google Chrome（Playwright 的 `chrome` channel），每次启动独立的 fixture。按顺序运行，避免占用同一端口。
 
 ```bash
 npm run test:browser:pdf
+npm run test:browser:shell
+npm run test:browser:workspace
+npm run test:browser:organization
+npx playwright test --config playwright.math.config.mjs
 ```
 
-常用只读诊断与索引维护命令：
+调整界面时，可以让本地 Vite 通过 `SCHOLARLOOM_API_PROXY=http://<host>:<port> npm run dev` 读取另一个实例的 API。
+这会对目标实例发出真实请求，只用于浏览，不要在其中执行写操作。
+
+停止服务后，可运行诊断或按需重建派生索引。
 
 ```bash
 npm run diagnostics

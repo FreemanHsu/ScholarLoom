@@ -18,6 +18,7 @@ import type { ImportStore } from "./import-store.js";
 import type { StorageLayout } from "./layout.js";
 import { PaperOrganizationStoreError } from "./paper-organization-store.js";
 import type { PaperOrganizationCoordinator } from "./paper-organization-coordinator.js";
+import { reportBackgroundFailure, runGuarded } from "../background-failure.js";
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 const stableJson = (value: unknown) => JSON.stringify(value);
@@ -125,6 +126,10 @@ export class PaperTaxonomyCoordinator {
   }
 
   #pump(): void {
+    runGuarded("paper-taxonomy.pump", () => this.#pumpOnce());
+  }
+
+  #pumpOnce(): void {
     if (this.#closed) return;
     this.#pumpBackfill();
     if (this.#active) return;
@@ -139,7 +144,8 @@ export class PaperTaxonomyCoordinator {
       .run(now, now, queued.id, queued.run_epoch).changes;
     if (!changed) return;
     const controller = new AbortController();
-    const promise = this.#run(queued, controller).finally(() => {
+    const promise = this.#run(queued, controller)
+      .catch((error) => reportBackgroundFailure("paper-taxonomy.run", error)).finally(() => {
       this.#active = null;
       this.#pump();
     });
@@ -157,13 +163,13 @@ export class PaperTaxonomyCoordinator {
       const result = await this.runner.propose({
         context: manifest,
         signal: controller.signal,
-        onActivity: (activity) => {
+        onActivity: (activity) => runGuarded("paper-taxonomy.activity", () => {
           if (!activity.type || !activity.text) return;
           this.#database.prepare(`INSERT INTO agent_run_activities
             (job_run_id,run_epoch,event_type,display_text,metadata_json,created_at)
             VALUES (?,?,?,?,?,?)`).run(run.id, run.run_epoch, activity.type,
               activity.text.slice(0, 500), stableJson(activity.metadata ?? {}), this.#now().toISOString());
-        },
+        }),
       });
       validatePaperTaxonomyResult(result, manifest);
       this.#commit(run, manifest, result, this.#now().getTime() - started);

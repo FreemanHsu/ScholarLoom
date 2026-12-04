@@ -19,7 +19,7 @@ describe("import progress monitoring", () => {
     await poll?.();
 
     await expect(completion).resolves.toBeUndefined();
-    expect(onProgress).toHaveBeenCalledWith("succeeded");
+    expect(onProgress).toHaveBeenCalledWith({ state: "succeeded", error: null });
     expect(unsubscribe).toHaveBeenCalledOnce();
     expect(stopPolling).toHaveBeenCalledOnce();
   });

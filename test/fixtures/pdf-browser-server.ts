@@ -1,6 +1,8 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+// @ts-expect-error The browser fixture teardown is plain JavaScript.
+import { removeFixtureTree } from "./pdf-browser-teardown.mjs";
 
 const port = Number.parseInt(process.env.SCHOLARLOOM_PORT ?? "3014", 10);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("invalid PDF browser fixture port");
@@ -12,7 +14,7 @@ function removeMarkedFixture(): void {
   if (dirname(markedRoot) !== tmpdir() || !basename(markedRoot).startsWith("scholarloom-pdf-browser-")) {
     throw new Error(`Refusing to clean unexpected browser fixture root: ${markedRoot}`);
   }
-  rmSync(markedRoot, { recursive: true, force: true });
+  removeFixtureTree(markedRoot);
   unlinkSync(fixtureMarker);
 }
 
@@ -24,7 +26,7 @@ let cleaned = false;
 function cleanup(): void {
   if (cleaned) return;
   cleaned = true;
-  rmSync(fixtureRoot, { recursive: true, force: true });
+  removeFixtureTree(fixtureRoot);
   if (existsSync(fixtureMarker) && readFileSync(fixtureMarker, "utf8") === fixtureRoot) unlinkSync(fixtureMarker);
 }
 

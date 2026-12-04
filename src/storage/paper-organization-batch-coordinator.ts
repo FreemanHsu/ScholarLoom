@@ -3,6 +3,7 @@ import Database from "better-sqlite3";
 import type { ImportStore } from "./import-store.js";
 import type { StorageLayout } from "./layout.js";
 import { PaperOrganizationStoreError } from "./paper-organization-store.js";
+import { runGuarded } from "../background-failure.js";
 
 export class PaperOrganizationBatchCoordinator {
   readonly #database: Database.Database;
@@ -68,6 +69,10 @@ export class PaperOrganizationBatchCoordinator {
   }
 
   #pump(): void {
+    runGuarded("paper-organization-batch.pump", () => this.#pumpOnce());
+  }
+
+  #pumpOnce(): void {
     if (this.#closed || this.#active) return;
     const batch = this.#database.prepare(`SELECT id,action FROM paper_organization_batches
       WHERE state IN ('reserved','applying') ORDER BY created_at,id LIMIT 1`).get() as

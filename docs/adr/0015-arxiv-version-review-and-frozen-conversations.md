@@ -6,8 +6,11 @@ Accepted — 2026-08-14
 
 ## Decision
 
-Paper open and an explicit manual check resolve arXiv metadata and persist a fixed
-candidate only when its numeric version is newer than `papers.current_version_id`.
+Opening a Paper first loads the saved workspace from local storage. Once it is
+visible, the browser calls the same version check endpoint as the manual button.
+A slow or unavailable arXiv connection does not block reading. Concurrent checks
+for the same Paper share one lookup. A check persists a fixed candidate only when
+its numeric version is newer than `papers.current_version_id`.
 There is no scheduled polling in this slice. A higher observation supersedes older
 pending arXiv candidates; rejected or accepted versions do not reappear.
 

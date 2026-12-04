@@ -1,6 +1,14 @@
 import type { DirectPdfReference } from "../domain/paper-import-reference.js";
 import { PdfMetadataExtractor, type PaperMetadata } from "./pdf-metadata.js";
-import { PaperSourceError, SafePdfDownloader, type DownloadedPdf } from "./safe-pdf-downloader.js";
+import { PaperSourceError, SafePdfDownloader, type DownloadedPdf, type PdfDownloadProgress } from "./safe-pdf-downloader.js";
+
+export const DIRECT_PDF_DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
+
+type DirectPdfPrepareOptions = {
+  signal?: AbortSignal;
+  onDownloadProgress?: (progress: PdfDownloadProgress) => void;
+  onMetadata?: () => void;
+};
 
 export type PreparedDirectPdfImport = DownloadedPdf & {
   reference: DirectPdfReference;
@@ -21,10 +29,16 @@ export class DirectPdfPreparationError extends PaperSourceError {
 }
 
 export class DirectPdfSource implements PaperSourceAdapter<DirectPdfReference, PreparedDirectPdfImport> {
-  constructor(readonly downloader = new SafePdfDownloader(), readonly metadata = new PdfMetadataExtractor()) {}
+  constructor(readonly downloader = new SafePdfDownloader({ totalTimeoutMs: DIRECT_PDF_DOWNLOAD_TIMEOUT_MS }),
+    readonly metadata = new PdfMetadataExtractor()) {}
 
-  async prepare(reference: DirectPdfReference): Promise<PreparedDirectPdfImport> {
-    const downloaded = await this.downloader.download(reference.normalizedUrl);
+  async prepare(reference: DirectPdfReference, options: DirectPdfPrepareOptions = {}): Promise<PreparedDirectPdfImport> {
+    const downloaded = await this.downloader.download(reference.normalizedUrl, {
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.onDownloadProgress ? { onProgress: options.onDownloadProgress } : {}),
+    });
+    options.signal?.throwIfAborted();
+    options.onMetadata?.();
     return this.prepareDownloaded(reference, downloaded);
   }
 

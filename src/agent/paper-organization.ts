@@ -86,7 +86,18 @@ export type PaperOrganizationRunner = {
 
 export function normalizePaperOrganizationAgentResult(
   result: PaperOrganizationAgentResult,
+  manifest?: Pick<PaperOrganizationManifest, "paper">,
 ): PaperOrganizationAgentResult {
+  // A Paper without a distinct name tempts the model to offer the title itself as its Alias.
+  // That is not an Alias, but it is not a contract violation either: drop it and report not-needed.
+  if (result.alias && manifest) {
+    const title = normalizePaperLookup(manifest.paper.title);
+    const candidates = result.alias.candidates.filter((candidate) =>
+      candidate.name.trim().length > 0 && normalizePaperLookup(candidate.name) !== title);
+    if (candidates.length !== result.alias.candidates.length) {
+      result = { ...result, alias: { outcome: candidates.length > 0 ? "proposal" : "not-needed", candidates } };
+    }
+  }
   if (!result.primary || result.primary.outcome === "no-fit" || !result.primary.recommendedTopicId) {
     return result;
   }

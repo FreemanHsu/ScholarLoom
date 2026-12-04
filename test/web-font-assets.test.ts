@@ -28,7 +28,6 @@ describe("self-hosted web fonts", () => {
     expect(entrypoint).toContain('import "@fontsource/dm-sans/400.css";');
     expect(entrypoint).toContain('import "@fontsource/dm-sans/500.css";');
     expect(entrypoint).toContain('import "@fontsource/dm-sans/600.css";');
-    expect(entrypoint).toContain('import "@fontsource/newsreader/500.css";');
-    expect(entrypoint).toContain('import "@fontsource/newsreader/500-italic.css";');
+    expect(entrypoint).not.toContain("@fontsource/newsreader");
   });
 });
