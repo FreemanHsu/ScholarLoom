@@ -1,3 +1,4 @@
+// Self-signed TLS fixture for papers.example.test. Trusted only by the loopback proxy transport test.
 export const proxyTestCertificate = `-----BEGIN CERTIFICATE-----
 MIIDPTCCAiWgAwIBAgIUQL4VH44r3hZiVNJiyPEhg+N5K5UwDQYJKoZIhvcNAQEL
 BQAwHjEcMBoGA1UEAwwTcGFwZXJzLmV4YW1wbGUudGVzdDAeFw0yNjA4MDMwOTU5

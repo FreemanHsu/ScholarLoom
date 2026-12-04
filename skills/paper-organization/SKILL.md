@@ -13,7 +13,13 @@ Direction catalog.
 - Default explanatory language is Chinese. Preserve English proper names and
   technical terms when translation would reduce precision.
 - An Alias must be usable in normal conversation to refer to the whole Paper.
+- Propose one Alias candidate: the name the authors themselves use for the whole Paper
+  (usually the name before the colon in the title). Add a second candidate only when the
+  Paper is genuinely known by two distinct names. Never add a descriptive paraphrase of
+  the title or the method as an extra candidate.
 - Never invent an acronym from ordinary title initials.
+- Never propose the Paper title itself (or a trivial rewording of it) as an Alias. When
+  the Paper has no distinct name, return alias outcome `not-needed` with no candidates.
 - Do not use a dataset, component, objective, model variant, or experiment label as a
   Paper Alias.
 - `user-defined` is reserved for the user and must never be emitted.

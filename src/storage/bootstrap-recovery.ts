@@ -17,6 +17,10 @@ export function recoverInterruptedRuns(database: Database.Database, now: string)
         VALUES (?,'message-interrupted',?,?)`).run(run.conversation_id,
           JSON.stringify({ jobRunId: run.id, userMessageId: run.user_message_id }), now);
     }
+    database.prepare(`UPDATE import_requests SET resolution_status='failed',error_code='process-interrupted',
+      error_detail='导入因服务停止而中断，请重试。',completed_at=? WHERE reference_kind='direct-pdf' AND resolution_status='pending'
+      AND EXISTS (SELECT 1 FROM job_runs j WHERE j.import_request_id=import_requests.id AND j.job_type='paper-import'
+        AND j.paper_id IS NULL AND j.state='running')`).run(now);
     database.prepare(`UPDATE job_runs SET state='interrupted',progress=1,failure_kind='process_interrupted',
       error_json='{"code":"process-interrupted"}',completed_at=?,heartbeat_at=?,run_epoch=run_epoch+1,
       lease_owner=NULL,lease_expires_at=NULL WHERE state IN ('running','canceling')`).run(now, now);

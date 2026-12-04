@@ -366,7 +366,7 @@ direct-PDF 保持返回本地 Artifact URL，但统一成：
 - processing/failed 状态在 Paper 页面展示，失败走既有 retry，不重新生成 Proposal；
 - 错误文案按稳定 code 映射，不再把所有失败折叠成“候选版本尚未通过来源核验”。
 
-Paper 工作区的 `updateProposal` 与全局 `/api/proposals` 必须来自同一持久化 Proposal，不能产生
+Paper 版本检查接口返回的 `proposal` 与全局 `/api/proposals` 必须来自同一持久化 Proposal，不能产生
 只存在于响应中的临时候选。
 
 ### 9.1 Conversation 版本语义

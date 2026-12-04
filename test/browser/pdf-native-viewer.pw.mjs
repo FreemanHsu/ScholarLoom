@@ -60,7 +60,7 @@ test("A4 and Letter Evidence pages remain fit-to-width as the Paper Workspace re
   const initialLetterZoom = (await nativeViewerState(page)).zoom;
   await page.screenshot({ path: testInfo.outputPath("letter-page-2-fit-width.png") });
 
-  const divider = page.getByRole("separator", { name: "调整 Summary 与工作区宽度" });
+  const divider = page.getByRole("separator", { name: "调整正文与侧栏宽度" });
   for (let press = 0; press < 3; press += 1) await divider.press("ArrowRight");
   await expect(divider).toHaveAttribute("aria-valuenow", "56");
   await expectFitToWidth(page);

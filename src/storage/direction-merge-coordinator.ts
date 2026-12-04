@@ -3,6 +3,7 @@ import Database from "better-sqlite3";
 import type { ImportStore } from "./import-store.js";
 import type { StorageLayout } from "./layout.js";
 import { PaperOrganizationStoreError } from "./paper-organization-store.js";
+import { runGuarded } from "../background-failure.js";
 
 export class DirectionMergeCoordinator {
   readonly #database: Database.Database;
@@ -35,6 +36,10 @@ export class DirectionMergeCoordinator {
   }
 
   #pump(): void {
+    runGuarded("direction-merge.pump", () => this.#pumpOnce());
+  }
+
+  #pumpOnce(): void {
     if (this.#closed || this.#active) return;
     const command = this.#database.prepare(`SELECT id,state FROM direction_merge_commands
       WHERE state IN ('reserved','superseding','migrating') ORDER BY created_at,id LIMIT 1`).get() as

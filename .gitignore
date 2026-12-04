@@ -12,3 +12,14 @@ output/
 # OS and editor noise.
 .DS_Store
 *.swp
+
+# Local credentials and external data roots accidentally placed in this checkout.
+.env
+.env.*
+!.env.example
+/ScholarLoomData/
+/vault/
+/originals/
+/state/
+/derived/
+/cache/

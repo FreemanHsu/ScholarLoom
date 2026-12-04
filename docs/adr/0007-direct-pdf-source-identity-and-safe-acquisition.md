@@ -35,3 +35,26 @@ Missing title, authors, or year produces a durable `paper-metadata-incomplete` f
 filenames and URL paths are never promoted to scholarly metadata. The Import Request is
 created before acquisition, and safely validated bytes are frozen as an Artifact even
 when this metadata check fails.
+
+Direct URL submissions and source retries return an Import Request and Job Run
+before acquisition. The same Job Run records the current acquisition stage and
+sampled download bytes for SSE and status polling, then continues into ingestion
+if a new Paper Version is created. The direct PDF transfer budget is ten minutes,
+with existing socket inactivity and file-size limits. An interrupted acquisition
+is retryable. The retry reuses a frozen original when one is available.
+
+First-page inference never records URLs, e-mail addresses, numbered or table-of-contents
+headings, affiliation rows, or bare superscript markers as authors. A display-size line
+directly below the title is a subtitle and joins the title. Wide gaps between text runs on
+an author row separate names. An embedded Author value that is only a document label
+(`<Org> Technical Report`) attributes the work to the organization, and an anonymous
+template value yields to named authors on the page.
+
+Because these rules evolve, already imported direct PDFs are corrected by an explicit
+operator command rather than silently on startup. `data:paper-metadata` re-derives
+metadata from the immutable original and previews the difference without writing. With
+`--apply`, it requires the runtime lock and commits each correction as a recoverable
+`paper-metadata` KnowledgeWriteRequest: `paper.md` remains the authority, and the same
+intent's metadata-commit phase repairs the SQLite title and author copies before the
+catalog is rebuilt. A `paper.md` that changed outside ScholarLoom is reported and left
+untouched. arXiv metadata is never re-derived.

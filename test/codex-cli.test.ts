@@ -421,21 +421,71 @@ process.stdin.on("end", () => {
     const executable = join(directory, "codex");
     await writeFile(executable, `#!/usr/bin/env node
 const fs = require("node:fs");
+const { spawn } = require("node:child_process");
 const args = process.argv.slice(2);
 const configs = args.flatMap((arg, index) => args[index - 1] === "-c" ? [arg] : []);
 if (!configs.includes('approval_policy="never"')) process.exit(61);
 const visual = configs.find((value) => value.startsWith("mcp_servers.visual="));
 if (!visual || !visual.includes("visual-evidence-mcp-server.ts") || !visual.includes("command=")) process.exit(62);
 if (visual.includes("http") || visual.includes("filesystem") || visual.includes("search")) process.exit(63);
-const binding = process.env.SCHOLARLOOM_VISUAL_BINDING_FILE;
+if (process.env.SCHOLARLOOM_VISUAL_BINDING_FILE) process.exit(74);
+if (!visual.includes("required=true")) process.exit(73);
+const bindingMatch = /env=\\{SCHOLARLOOM_VISUAL_BINDING_FILE=("(?:[^"\\\\]|\\\\.)*")\\}/.exec(visual);
+if (!bindingMatch) process.exit(75);
+const binding = JSON.parse(bindingMatch[1]);
+
 if (!binding || !fs.existsSync(binding)) process.exit(64);
 const parsed = JSON.parse(fs.readFileSync(binding, "utf8"));
 if (parsed.attemptId !== "job:visual-mcp" || parsed.runEpoch !== 7) process.exit(65);
+const commandMatch = /command=("(?:[^"\\\\]|\\\\.)*")/.exec(visual);
+const argsMatch = /args=(\\[[^\\]]*\\])/.exec(visual);
+if (!commandMatch || !argsMatch) process.exit(78);
+const mcp = spawn(JSON.parse(commandMatch[1]), JSON.parse(argsMatch[1]), {
+  cwd: args[args.indexOf("--cd") + 1],
+  env: { ...process.env, SCHOLARLOOM_VISUAL_BINDING_FILE: binding },
+  stdio: ["pipe", "pipe", "pipe"],
+});
+let buffer = "";
+let stderr = "";
+const pending = new Map();
+mcp.stdout.on("data", (chunk) => {
+  buffer += chunk.toString();
+  const lines = buffer.split("\\n");
+  buffer = lines.pop();
+  for (const line of lines) {
+    if (!line) continue;
+    const response = JSON.parse(line);
+    pending.get(response.id)?.(response);
+    pending.delete(response.id);
+  }
+});
+mcp.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
+function request(id, method, params) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("mcp-timeout:" + stderr)), 5_000);
+    pending.set(id, (response) => { clearTimeout(timer); resolve(response); });
+    mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\\n");
+  });
+}
 const output = args[args.indexOf("--output-last-message") + 1];
 process.stdin.resume();
-process.stdin.on("end", () => fs.writeFileSync(output, JSON.stringify({ answer: "insufficient",
-  groundingStatus: "insufficient_evidence", citations: [], usage: { status: "unavailable",
-  inputTokens: null, cachedInputTokens: null, outputTokens: null, totalTokens: null } })));
+process.stdin.on("end", async () => {
+  try {
+    await request(1, "initialize", { protocolVersion: "2024-11-05", capabilities: {},
+      clientInfo: { name: "fixture-codex", version: "1" } });
+    const listed = await request(2, "tools/list", {});
+    const names = listed.result?.tools?.map((tool) => tool.name).sort();
+    if (JSON.stringify(names) !== JSON.stringify([
+      "budget_status", "inspect_pdf_page", "verify_text_citation",
+    ])) throw new Error("mcp-tools-missing");
+    fs.writeFileSync(output, JSON.stringify({ answer: "insufficient",
+      groundingStatus: "insufficient_evidence", citations: [], usage: { status: "unavailable",
+      inputTokens: null, cachedInputTokens: null, outputTokens: null, totalTokens: null } }));
+  } catch (error) {
+    process.stderr.write(String(error));
+    process.exitCode = 79;
+  } finally { mcp.kill("SIGTERM"); }
+});
 `, "utf8");
     await chmod(executable, 0o700);
     const originalPath = process.env.PATH;
@@ -447,6 +497,34 @@ process.stdin.on("end", () => fs.writeFileSync(output, JSON.stringify({ answer: 
       })).resolves.toMatchObject({ groundingStatus: "insufficient_evidence" });
       await expect(readdir(join(layout.tmpRoot, "visual-bindings"))).resolves.toEqual([]);
     } finally { process.env.PATH = originalPath; }
+  });
+
+  it("fails before generating an answer when the evidence MCP cannot open its database", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "scholarloom-evidence-capability-failure-"));
+    const originalPath = process.env.PATH;
+    try {
+      const layout = initializeDataRoot(join(directory, "data"));
+      const workspace = join(directory, "workspace");
+      await mkdir(workspace);
+      const executable = join(directory, "codex");
+      const marker = join(directory, "generation-started");
+      await writeFile(executable, `#!/usr/bin/env node
+if (process.argv.includes("--version")) { console.log("codex-cli 0.145.0"); process.exit(0); }
+require("node:fs").writeFileSync(${JSON.stringify(marker)}, "started");
+process.exit(79);
+`, { mode: 0o700 });
+      process.env.PATH = `${directory}:${originalPath ?? ""}`;
+      await mkdir(layout.databasePath);
+      await expect(new CodexCliRunner({ canaries: false, runtimeRoot: layout.tmpRoot, storageLayout: layout }).run({
+        attemptId: "attempt:broken-mcp", runEpoch: 1, workspaceRoot: workspace, question: "question",
+        signal: new AbortController().signal, onActivity() {},
+      })).rejects.toThrow("discussion-capability-mcp-unavailable");
+      await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(readdir(join(layout.tmpRoot, "visual-bindings"))).resolves.toEqual([]);
+    } finally {
+      process.env.PATH = originalPath;
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("registers invocation-local curated tools and accepts a citation-free model fallback", async () => {

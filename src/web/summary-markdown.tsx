@@ -4,6 +4,7 @@ import type { Link, Parent, Root, Text } from "mdast";
 import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import { remarkLatexMath } from "./remark-latex-math.js";
 import "katex/dist/katex.min.css";
 
 export type SummaryMarkdownProps = {
@@ -129,7 +130,7 @@ function SummaryCodeBlock({ children }: { children?: ReactNode }) {
 
 export function SummaryMarkdown(props: SummaryMarkdownProps) {
   return <div className="summary-markdown"><Markdown
-    remarkPlugins={[remarkGfm, remarkMath, remarkPdfEvidence(props.pageCount), remarkUnclosedMath()]}
+    remarkPlugins={[remarkGfm, remarkMath, remarkLatexMath, remarkPdfEvidence(props.pageCount), remarkUnclosedMath()]}
     rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: "warn" }]]}
     urlTransform={(url, key) => key === "src" ? undefined : safeSummaryUrl(url)}
     components={{

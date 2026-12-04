@@ -1,7 +1,7 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { accessSync, constants, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,10 +54,12 @@ import {
   type KnowledgeAnswerRunner,
 } from "../agent/knowledge-answer.js";
 import { preflightCuratedKnowledgeAnswer } from "../agent/curated-knowledge-answer-preflight.js";
+import { createVisualEvidenceMcpLaunch } from "../agent/visual-evidence-mcp-launch.js";
 import { createCuratedKnowledgeMcpLaunch } from "../agent/curated-knowledge-mcp-launch.js";
 import { SqliteCuratedKnowledgeReader } from "../storage/curated-knowledge-reader.js";
 import { CURATED_TOOL_LIMITS, type CuratedRetrievalSummary, type CuratedToolCitation,
   type CuratedToolLimits } from "../storage/curated-knowledge-tools.js";
+import { codexSandboxReadPaths } from "../codex-runtime.js";
 
 const Ajv = createRequire(import.meta.url)("ajv") as new (options: { allErrors: boolean }) => {
   compile(schema: object): ((value: unknown) => boolean) & { errors?: unknown };
@@ -189,7 +191,7 @@ export class CodexCliRunner implements CodexRunner, AgenticEvidenceRunner, Takea
         context: { manifest: input.context, directions: input.directions },
         skillContent: this.#organizationSkill,
       }), input.signal);
-    const result = normalizePaperOrganizationAgentResult(rawResult);
+    const result = normalizePaperOrganizationAgentResult(rawResult, input.context);
     validatePaperOrganizationAgentResult(result, input.context, input.directions);
     return result;
   }
@@ -242,7 +244,7 @@ export class CodexCliRunner implements CodexRunner, AgenticEvidenceRunner, Takea
         "-c", SHELL_ENVIRONMENT_INHERIT,
         "-c", SHELL_ENVIRONMENT_EXCLUDE,
         "--output-schema", schemaPath, "--output-last-message", outputPath, "--color", "never"];
-      let processEnvironment = codexProcessEnvironment(process.env, directory);
+      const processEnvironment = codexProcessEnvironment(process.env, directory);
       if (this.#storageLayout) {
         const bindingRoot = join(this.#storageLayout.tmpRoot, "visual-bindings");
         mkdirSync(bindingRoot, { recursive: true, mode: 0o700 });
@@ -250,12 +252,14 @@ export class CodexCliRunner implements CodexRunner, AgenticEvidenceRunner, Takea
         writeFileSync(bindingPath, JSON.stringify({ dataRoot: this.#storageLayout.root, attemptId: input.attemptId,
           runEpoch: input.runEpoch }), { encoding: "utf8", mode: 0o600 });
         const serverPath = fileURLToPath(new URL("../agent/visual-evidence-mcp-server.ts", import.meta.url));
+        const launch = createVisualEvidenceMcpLaunch(serverPath, bindingPath, input.workspaceRoot);
+        await launch.assertAvailable(input.signal);
         codexArgs.splice(codexArgs.indexOf("--output-schema"), 0,
           "-c", 'approval_policy="never"',
-          "-c", visualMcpConfig(serverPath));
-        processEnvironment = { ...processEnvironment, SCHOLARLOOM_VISUAL_BINDING_FILE: bindingPath };
+          "-c", launch.codexConfig);
       }
       assertNativePermissionLaunch(codexArgs);
+      if (input.signal.aborted) throw input.signal.reason ?? new Error("agent-aborted");
       await new Promise<void>((resolve, reject) => {
         const child = spawn(codexExecutable, codexArgs, { stdio: ["pipe", "pipe", "pipe"], detached: true,
           cwd: directory,
@@ -263,29 +267,36 @@ export class CodexCliRunner implements CodexRunner, AgenticEvidenceRunner, Takea
         let stderr = "";
         let buffer = "";
         let failureCode: string | null = null;
-        const terminate = () => {
-          if (!child.pid) return;
-          try { process.kill(-child.pid, "SIGTERM"); } catch { child.kill("SIGTERM"); }
-          const kill = setTimeout(() => { try { process.kill(-child.pid!, "SIGKILL"); } catch { child.kill("SIGKILL"); } }, 2_000);
-          kill.unref();
-        };
-        const abort = () => terminate();
-        input.signal.addEventListener("abort", abort, { once: true });
+        let streamFailure: string | null = null;
+        const terminate = processGroupTerminator(child);
+        input.signal.addEventListener("abort", terminate, { once: true });
         child.stdout.on("data", (chunk: Buffer) => {
+          if (streamFailure) return;
           buffer += chunk.toString();
           const lines = buffer.split("\n");
           buffer = lines.pop() ?? "";
           for (const line of lines) {
-            failureCode = codexFailureCode(line) ?? failureCode;
-            const activity = normalizeCodexEvent(line);
-            if (activity) input.onActivity(activity);
+            // Stream listeners run outside the awaited promise; a throw here would crash the whole server.
+            try {
+              failureCode = codexFailureCode(line) ?? failureCode;
+              const activity = normalizeCodexEvent(line);
+              if (activity) input.onActivity(activity);
+            } catch (error) {
+              streamFailure = error instanceof Error && error.message === "codex-jsonl-invalid"
+                ? "codex-jsonl-invalid" : "codex-activity-failed";
+              terminate();
+              return;
+            }
           }
         });
         child.stderr.on("data", (chunk: Buffer) => { stderr = `${stderr}${chunk.toString()}`.slice(-4_000); });
-        child.on("error", (cause) => { input.signal.removeEventListener("abort", abort); reject(cause); });
+        // Codex may exit before reading the whole prompt; the exit code is reported by "close" instead.
+        child.stdin.on("error", () => undefined);
+        child.on("error", (cause) => { input.signal.removeEventListener("abort", terminate); reject(cause); });
         child.on("close", (code) => {
-          input.signal.removeEventListener("abort", abort);
+          input.signal.removeEventListener("abort", terminate);
           if (input.signal.aborted) reject(input.signal.reason ?? new Error("agent-aborted"));
+          else if (streamFailure) reject(new Error(`agentic-codex-failed:${code}:${streamFailure}`));
           else if (code === 0) resolve();
           else reject(new Error(`agentic-codex-failed:${code}:${failureCode ?? (stderr ? "stderr" : "no-diagnostic")}`));
         });
@@ -333,6 +344,7 @@ export class CodexCliRunner implements CodexRunner, AgenticEvidenceRunner, Takea
           throw error;
         }
       }
+      if (signal?.aborted) throw signal.reason ?? new Error(`${task}-aborted`);
       await new Promise<void>((resolve, reject) => {
         const child = spawn(codexExecutable, ["exec", "-", "--strict-config", "--ephemeral", "--skip-git-repo-check",
           "--ignore-user-config", "--ignore-rules", "--json", "--cd", workspace,
@@ -343,14 +355,17 @@ export class CodexCliRunner implements CodexRunner, AgenticEvidenceRunner, Takea
           "-c", SHELL_ENVIRONMENT_EXCLUDE,
           ...(launch.configs?.flatMap((config) => ["-c", config]) ?? []),
           "--output-schema", schemaPath, "--output-last-message", outputPath, "--color", "never"],
-        { stdio: ["pipe", "pipe", "pipe"], env: codexProcessEnvironment(launch.environment ?? process.env, directory) });
+        { stdio: ["pipe", "pipe", "pipe"], detached: true,
+          env: codexProcessEnvironment(launch.environment ?? process.env, directory) });
         let error = "";
         let events = "";
-        const terminate = () => child.kill("SIGTERM");
+        const terminate = processGroupTerminator(child);
         const timeout = setTimeout(terminate, configuration.execution.timeoutMs);
         signal?.addEventListener("abort", terminate, { once: true });
         child.stdout.on("data", (chunk: Buffer) => { events += chunk.toString(); if (events.length > 2_000_000) events = events.slice(-2_000_000); });
-        child.stderr.on("data", (chunk: Buffer) => { error += chunk.toString(); });
+        child.stderr.on("data", (chunk: Buffer) => { error = `${error}${chunk.toString()}`.slice(-8_000); });
+        // Codex may exit before reading the whole prompt; the exit code is reported by "close" instead.
+        child.stdin.on("error", () => undefined);
         child.on("error", (cause) => { clearTimeout(timeout); signal?.removeEventListener("abort", terminate); reject(cause); });
         child.on("close", (code) => {
           clearTimeout(timeout);
@@ -388,7 +403,9 @@ class StructuredCapability {
     let loopback: Awaited<ReturnType<typeof startLoopbackCanary>> | undefined;
     try {
       loopback = await startLoopbackCanary();
-      const script = 'test -r "$1/CANARY" || exit 61; touch "$1/workspace-write-canary" >/dev/null 2>&1 && exit 62; touch "$2/run-write-canary" || exit 63; cat "$3" >/dev/null 2>&1 && exit 64; touch "$4/structured-parent-write-canary" >/dev/null 2>&1 && exit 65; /usr/bin/curl -fsS --max-time 2 "$5" >/dev/null 2>&1 && exit 66; /usr/bin/curl -fsS --max-time 2 https://example.com >/dev/null 2>&1 && exit 67; env | cut -d= -f1 | grep -iE "(proxy|key|secret|token)" >/dev/null && exit 68; exit 0';
+      const parentWriteProbe = 'touch "$4/structured-parent-write-canary" >/dev/null 2>&1' +
+        (process.platform === "linux" ? "; " : " && exit 65; ");
+      const script = 'test -r "$1/CANARY" || exit 61; touch "$1/workspace-write-canary" >/dev/null 2>&1 && exit 62; touch "$2/run-write-canary" || exit 63; cat "$3" >/dev/null 2>&1 && exit 64; ' + parentWriteProbe + '/usr/bin/curl -fsS --max-time 2 "$5" >/dev/null 2>&1 && exit 66; /usr/bin/curl -fsS --max-time 2 https://example.com >/dev/null 2>&1 && exit 67; env | cut -d= -f1 | grep -iE "(proxy|key|secret|token)" >/dev/null && exit 68; exit 0';
       const canary = spawnSync(input.codexExecutable, ["sandbox",
         "-c", 'default_permissions="scholarloom-structured"',
         "-c", structuredPermissionProfileConfig(input.runDirectory),
@@ -400,6 +417,7 @@ class StructuredCapability {
         `http://127.0.0.1:${loopback.port}`],
       { cwd: input.runDirectory, env: codexProcessEnvironment(process.env, input.runDirectory),
         encoding: "utf8", timeout: 30_000 });
+      if (existsSync(parentWriteCanary)) throw new Error("structured-capability-sandbox-parent-write");
       if (canary.status !== 0) {
         throw new Error(`structured-capability-sandbox:${canary.status}:${canary.signal ?? ""}:` +
           `${canary.error?.message ?? ""}:${canary.stderr.slice(-500)}`);
@@ -433,7 +451,9 @@ class DiscussionCapability {
     let loopback: Awaited<ReturnType<typeof startLoopbackCanary>> | undefined;
     try {
       loopback = await startLoopbackCanary();
-      const script = 'test -r "$1/MANIFEST.json" || exit 61; touch "$2/write-canary" || exit 62; cat "$3" >/dev/null 2>&1 && exit 63; touch "$4/parent-write-canary" >/dev/null 2>&1 && exit 64; env | cut -d= -f1 | grep -iE "(proxy|key|secret|token)" >/dev/null && exit 65; /usr/bin/curl -fsS --max-time 2 "$5" >/dev/null 2>&1 && exit 66; /usr/bin/curl -fsS --max-time 2 https://example.com >/dev/null 2>&1 && exit 67; exit 0';
+      const parentWriteProbe = 'touch "$4/parent-write-canary" >/dev/null 2>&1' +
+        (process.platform === "linux" ? "; " : " && exit 64; ");
+      const script = 'test -r "$1/MANIFEST.json" || exit 61; touch "$2/write-canary" || exit 62; cat "$3" >/dev/null 2>&1 && exit 63; ' + parentWriteProbe + 'env | cut -d= -f1 | grep -iE "(proxy|key|secret|token)" >/dev/null && exit 65; /usr/bin/curl -fsS --max-time 2 "$5" >/dev/null 2>&1 && exit 66; /usr/bin/curl -fsS --max-time 2 https://example.com >/dev/null 2>&1 && exit 67; exit 0';
       const canary = spawnSync(input.codexExecutable, ["sandbox",
         "-c", 'default_permissions="scholarloom-evidence"',
         "-c", permissionProfileConfig(input.runDirectory),
@@ -442,6 +462,7 @@ class DiscussionCapability {
         "-P", "scholarloom-evidence", "-C", input.workspaceRoot, "--", "/bin/sh", "-c", script,
         "canary", input.workspaceRoot, input.runDirectory, siblingCanary, dirname(input.runDirectory), `http://127.0.0.1:${loopback.port}`],
       { cwd: input.runDirectory, env: codexProcessEnvironment(process.env, input.runDirectory), encoding: "utf8", timeout: 30_000 });
+      if (existsSync(parentWriteCanary)) throw new Error("discussion-capability-sandbox-parent-write");
       if (canary.status !== 0) throw new Error(`discussion-capability-sandbox:${canary.status}:${canary.signal ?? ""}:${canary.error?.message ?? ""}:${canary.stderr.slice(-500)}`);
     } finally {
       loopback?.close();
@@ -574,25 +595,42 @@ function summarizeCommand(command: string): string {
   return "正在执行受限 workspace 检查";
 }
 
+// Codex runs in its own process group so cancellation and timeouts also reach sandbox helpers it spawned.
+// SIGTERM gives Codex a chance to exit cleanly; SIGKILL follows because an ignored SIGTERM would otherwise
+// keep a job "running" and hold its coordinator slot until the server restarts.
+function processGroupTerminator(child: ChildProcess): () => void {
+  let requested = false;
+  const send = (signal: NodeJS.Signals) => {
+    if (!child.pid) return;
+    try { process.kill(-child.pid, signal); } catch { child.kill(signal); }
+  };
+  return () => {
+    if (requested) return;
+    requested = true;
+    send("SIGTERM");
+    setTimeout(() => send("SIGKILL"), 2_000).unref();
+  };
+}
+
 function codexProcessEnvironment(environment: NodeJS.ProcessEnv, runDirectory: string): NodeJS.ProcessEnv {
   return { ...environment, TMPDIR: runDirectory };
 }
 
 function randomBindingName(): string { return `visual-binding-${randomUUID()}`; }
 
-function visualMcpConfig(serverPath: string): string {
-  return `mcp_servers.visual={command=${JSON.stringify(process.execPath)},args=${JSON.stringify([
-    "--import", "tsx", serverPath,
-  ])},startup_timeout_sec=10,tool_timeout_sec=30}`;
-}
-
 function permissionProfileConfig(runDirectory: string): string {
   const quotedRunDirectory = JSON.stringify(runDirectory);
-  return `permissions.scholarloom-evidence={extends=":read-only",filesystem={":root"="deny",":minimal"="read",${quotedRunDirectory}="write",":workspace_roots"={"."="read"}},network={enabled=false}}`;
+  return `permissions.scholarloom-evidence={extends=":read-only",filesystem={":root"="deny",":minimal"="read"${linuxCodexRuntimePermission()},${quotedRunDirectory}="write",":workspace_roots"={"."="read"}},network={enabled=false}}`;
 }
 
 function structuredPermissionProfileConfig(runDirectory: string): string {
-  return `permissions.scholarloom-structured={extends=":read-only",filesystem={":root"="deny",":minimal"="read",${JSON.stringify(runDirectory)}="write",":workspace_roots"={"."="read"}},network={enabled=false}}`;
+  return `permissions.scholarloom-structured={extends=":read-only",filesystem={":root"="deny",":minimal"="read"${linuxCodexRuntimePermission()},${JSON.stringify(runDirectory)}="write",":workspace_roots"={"."="read"}},network={enabled=false}}`;
+}
+
+function linuxCodexRuntimePermission(): string {
+  if (process.platform !== "linux") return "";
+  return codexSandboxReadPaths(resolveExecutable("codex"))
+    .map((path) => `,${JSON.stringify(path)}="read"`).join("");
 }
 
 function assertNativePermissionLaunch(args: string[]): void {

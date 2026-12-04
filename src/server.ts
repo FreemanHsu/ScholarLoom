@@ -2,7 +2,7 @@ import { createApp, type PaperSource } from "./app.js";
 import { createFixturePdf, fixtureSummary, prepareFixtureRepository } from "./adapters/fixture.js";
 import { GitRepositoryAdapter } from "./adapters/git-repository.js";
 import { ArxivPaperSource } from "./adapters/arxiv.js";
-import { DirectPdfSource } from "./adapters/direct-pdf.js";
+import { DIRECT_PDF_DOWNLOAD_TIMEOUT_MS, DirectPdfSource } from "./adapters/direct-pdf.js";
 import { CodexCliRunner } from "./adapters/codex-cli.js";
 import { existsSync } from "node:fs";
 import { parsePort, requireLoopbackHost, resolvePdfProxyConfiguration } from "./runtime-config.js";
@@ -10,6 +10,7 @@ import { assertDataRootWritable, DATA_MANIFEST_NAME, defaultDataRoot, initialize
 import { acquireRuntimeLock } from "./storage/runtime-lock.js";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { readFileSync } from "node:fs";
 import { HttpConnectPdfTransport, PaperSourceError, SafePdfDownloader } from "./adapters/safe-pdf-downloader.js";
 import type { AgenticEvidenceRunner } from "./agent/agentic-evidence-runner.js";
@@ -22,6 +23,7 @@ import { VisualEvidenceStore } from "./storage/visual-evidence-store.js";
 import { MINIMUM_CODEX_VERSION } from "./agent/agent-configuration.js";
 import { FixtureCuratedKnowledgeRunner } from "./agent/fixture-curated-knowledge-runner.js";
 import { SqliteCuratedKnowledgeReader } from "./storage/curated-knowledge-reader.js";
+import { describeFailure } from "./background-failure.js";
 
 const fixture = process.env.SCHOLARLOOM_FIXTURE === "1";
 const pdfOptimization = process.env.SCHOLARLOOM_PDF_OPTIMIZATION === "lossless-linearization";
@@ -111,17 +113,26 @@ const paperSource: PaperSource = fixture ? {
   } : {}),
 });
 const directPdfSource = fixture ? {
-  async prepare(reference: import("./domain/paper-import-reference.js").DirectPdfReference) {
+  async prepare(reference: import("./domain/paper-import-reference.js").DirectPdfReference,
+    options?: Parameters<DirectPdfSource["prepare"]>[1]) {
     if (reference.normalizedUrl.includes("not-a-pdf")) throw new PaperSourceError("paper-source-not-pdf");
-    const bytes = await createFixturePdf();
+    const title = "Locate Anything Fixture";
+    const bytes = await createFixturePdf(title);
+    if (reference.normalizedUrl.includes("slow-direct-pdf")) {
+      options?.onDownloadProgress?.({ receivedBytes: 400, totalBytes: bytes.byteLength });
+      await delay(2_000, undefined, { signal: options?.signal });
+      options?.onMetadata?.();
+      await delay(700, undefined, { signal: options?.signal });
+    }
     const contentHash = createHash("sha256").update(bytes).digest("hex");
     return { reference, sourceIdentity: reference.normalizedUrl, sourceType: "direct-pdf" as const,
       sourceVersion: `sha256:${contentHash}`, canonicalUrl: reference.normalizedUrl, bytes, contentHash,
       byteSize: bytes.byteLength, mediaType: "application/pdf",
-      metadata: { title: "Locate Anything Fixture", authors: ["Ada Fixture"], year: 2025 } };
+      metadata: { title, authors: ["Ada Fixture"], year: 2025 } };
   },
 } : new DirectPdfSource(new SafePdfDownloader({
   ...(proxyTransport ? { proxyTransport } : {}),
+  totalTimeoutMs: DIRECT_PDF_DOWNLOAD_TIMEOUT_MS,
 }));
 
 const host = requireLoopbackHost(process.env.SCHOLARLOOM_HOST ?? "127.0.0.1");
@@ -173,7 +184,10 @@ try {
         "https://github.com/example/manual": fixtureRepository!,
       }),
       codexRunner: {
-        async runSummary() { return fixtureSummary; },
+        async runSummary(context) {
+          if (context.title === "Locate Anything Fixture") await delay(1_200);
+          return fixtureSummary;
+        },
         async runChat(context) {
           await new Promise((resolve) => setTimeout(resolve, 1_200));
           if (context.content.includes("FAIL_CHAT_FIXTURE") && !fixtureChatFailures.has(context.content)) {
@@ -241,12 +255,25 @@ try {
   const shutdown = async () => {
     if (closing) return;
     closing = true;
-    await app.close();
-    fixtureKnowledgeReader?.close();
-    releaseRuntimeLock();
+    try {
+      await app.close();
+      fixtureKnowledgeReader?.close();
+    } finally { releaseRuntimeLock(); }
   };
   process.once("SIGINT", () => void shutdown());
   process.once("SIGTERM", () => void shutdown());
+  // A programming error must not leave a half-broken process serving LAN users. Log it, interrupt running
+  // work through the normal close path, and exit non-zero so systemd restarts into startup recovery.
+  const fatal = (kind: string) => (error: unknown) => {
+    console.error(`[scholarloom] ${kind}: ${describeFailure(error)}`);
+    process.exitCode = 1;
+    setTimeout(() => process.exit(1), 30_000).unref();
+    void shutdown().catch((closeError: unknown) => {
+      console.error(`[scholarloom] shutdown-failure: ${describeFailure(closeError)}`);
+    }).finally(() => process.exit(1));
+  };
+  process.on("uncaughtException", fatal("uncaught-exception"));
+  process.on("unhandledRejection", fatal("unhandled-rejection"));
   await app.listen({ host, port });
 } catch (error) {
   releaseRuntimeLock();

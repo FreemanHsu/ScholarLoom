@@ -35,7 +35,62 @@ async function waitForImport(app: Awaited<ReturnType<typeof createApp>>, importI
 }
 
 describe("arXiv Paper Version review", () => {
-  it("persists a fixed detected candidate when opening a Paper with a newer arXiv version", async () => {
+  it("returns the saved Paper while an arXiv version check is still waiting for metadata", async () => {
+    let releaseMetadata!: () => void;
+    let markChecking!: () => void;
+    const metadata = new Promise<void>((resolve) => { releaseMetadata = resolve; });
+    const checking = new Promise<void>((resolve) => { markChecking = resolve; });
+    let delayMetadata = false;
+    const app = await createApp({
+      storageLayout: await layout(),
+      paperSource: {
+        async resolve(arxivId) {
+          if (delayMetadata) {
+            markChecking();
+            await metadata;
+          }
+          return { arxivId, latestVersion: delayMetadata ? 4 : 3, title: "Offline Reading Fixture",
+            authors: ["Ada Fixture"], year: 2026 };
+        },
+        async fetchPdf() { return pdf("Saved text for offline reading."); },
+      },
+      codexRunner: {
+        async runSummary(context) {
+          const claim = context.pages[0]!.text;
+          return { sections: [{ key: "overview", title: "概述", body: claim }],
+            claims: [{ voice: "paper-evidence", claim, sourceHandle: "pdf-page:1" }], readStatus: "read" };
+        },
+      },
+    });
+    try {
+      const imported = await app.inject({ method: "POST", url: "/api/imports",
+        payload: { arxivUrl: "https://arxiv.org/abs/2608.00009v3" } });
+      const { paper, importRequest } = imported.json();
+      expect((await waitForImport(app, importRequest.id)).state).toBe("succeeded");
+      const path = `/api/papers/${encodeURIComponent(paper.id)}`;
+      delayMetadata = true;
+      const versionCheck = app.inject({ method: "POST", url: `${path}/check-version` }).then((response) => response);
+      await checking;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const workspace = await Promise.race([
+        app.inject({ method: "GET", url: path }).then((response) => response),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => reject(new Error("Paper Workspace waited for arXiv metadata")), 1_000);
+        }),
+      ]).finally(() => clearTimeout(timeout));
+      expect(workspace.statusCode).toBe(200);
+      expect(workspace.json()).toMatchObject({ paper: { id: paper.id, version: 3 },
+        pdf: { pageCount: 1, url: expect.stringMatching(/^\/api\/artifacts\//) },
+        summary: { readStatus: "read" } });
+      releaseMetadata();
+      expect((await versionCheck).json()).toMatchObject({ proposal: { currentVersion: 3, candidateVersion: 4 } });
+    } finally {
+      releaseMetadata();
+      await app.close();
+    }
+  });
+
+  it("persists a fixed candidate when the version check detects a newer arXiv version", async () => {
     let latestVersion = 3;
     const app = await createApp({
       storageLayout: await layout(),
@@ -58,9 +113,9 @@ describe("arXiv Paper Version review", () => {
     await waitForImport(app, imported.json().importRequest.id);
 
     latestVersion = 4;
-    const workspace = await app.inject({ method: "GET", url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}` });
-    expect(workspace.statusCode).toBe(200);
-    expect(workspace.json().updateProposal).toMatchObject({
+    const check = await app.inject({ method: "POST", url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}/check-version` });
+    expect(check.statusCode).toBe(200);
+    expect(check.json().proposal).toMatchObject({
       proposalType: "paper-version-update",
       currentVersion: 3,
       candidateVersion: 4,
@@ -75,13 +130,13 @@ describe("arXiv Paper Version review", () => {
       candidateVersionId: expect.stringContaining(":arxiv:v4") }),
     })]));
     const detectedAt = proposals.json().proposals.find((item: { id: string }) =>
-      item.id === workspace.json().updateProposal.id).payload.detectedAt;
-    await app.inject({ method: "GET", url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}` });
+      item.id === check.json().proposal.id).payload.detectedAt;
+    await app.inject({ method: "POST", url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}/check-version` });
     expect((await app.inject({ method: "GET", url: "/api/proposals" })).json().proposals.find((item: { id: string }) =>
-      item.id === workspace.json().updateProposal.id).payload.detectedAt).toBe(detectedAt);
+      item.id === check.json().proposal.id).payload.detectedAt).toBe(detectedAt);
     latestVersion = 5;
-    const redetected = await app.inject({ method: "GET", url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}` });
-    expect(redetected.json().updateProposal).toMatchObject({ candidateVersion: 5, reviewStatus: "pending" });
+    const redetected = await app.inject({ method: "POST", url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}/check-version` });
+    expect(redetected.json().proposal).toMatchObject({ candidateVersion: 5, reviewStatus: "pending" });
     const latestOnly = (await app.inject({ method: "GET", url: "/api/proposals" })).json().proposals;
     expect(latestOnly.find((item: { id: string }) => item.id.includes(":v4"))).toMatchObject({ reviewStatus: "superseded" });
     await app.close();
@@ -134,8 +189,8 @@ describe("arXiv Paper Version review", () => {
     const oldConversation = await app.inject({ method: "POST",
       url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}/conversations`, payload: {} });
     latestVersion = 4;
-    const detected = await app.inject({ method: "GET", url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}` });
-    const proposalId = detected.json().updateProposal.id;
+    const detected = await app.inject({ method: "POST", url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}/check-version` });
+    const proposalId = detected.json().proposal.id;
 
     const prepared = await app.inject({ method: "POST",
       url: `/api/proposals/${encodeURIComponent(proposalId)}/prepare`,
@@ -252,15 +307,17 @@ describe("arXiv Paper Version review", () => {
     const imported = await app.inject({ method: "POST", url: "/api/imports",
       payload: { arxivUrl: "https://arxiv.org/abs/2608.00003v3" } });
     latestVersion = 4;
-    const detected = await app.inject({ method: "GET", url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}` });
-    const proposalId = detected.json().updateProposal.id;
+    const detected = await app.inject({ method: "POST", url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}/check-version` });
+    const proposalId = detected.json().proposal.id;
     const opened = await app.inject({ method: "POST", url: `/api/proposals/${encodeURIComponent(proposalId)}/open-source` });
     expect(opened.json()).toEqual({ kind: "external", url: "https://arxiv.org/abs/2608.00003v4", version: 4 });
     const rejected = await app.inject({ method: "POST", url: `/api/proposals/${encodeURIComponent(proposalId)}/decisions`,
       headers: { "content-type": "application/json", "idempotency-key": "reject-v4" }, payload: { action: "reject" } });
     expect(rejected.statusCode).toBe(201);
     const workspace = await app.inject({ method: "GET", url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}` });
-    expect(workspace.json()).toMatchObject({ paper: { version: 3 }, updateProposal: null });
+    expect(workspace.json()).toMatchObject({ paper: { version: 3 } });
+    expect((await app.inject({ method: "POST", url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}/check-version` })).json())
+      .toEqual({ proposal: null });
     const proposals = (await app.inject({ method: "GET", url: "/api/proposals" })).json().proposals;
     expect(proposals.find((item: { id: string }) => item.id === proposalId).reviewStatus).toBe("rejected");
     await app.close();
@@ -297,8 +354,8 @@ describe("arXiv Paper Version review", () => {
       payload: { arxivUrl: "https://arxiv.org/abs/2608.00004v3" } });
     await waitForImport(app, imported.json().importRequest.id);
     latestVersion = 4;
-    const proposalId = (await app.inject({ method: "GET",
-      url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}` })).json().updateProposal.id;
+    const proposalId = (await app.inject({ method: "POST",
+      url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}/check-version` })).json().proposal.id;
     const prepared = await app.inject({ method: "POST", url: `/api/proposals/${encodeURIComponent(proposalId)}/prepare`,
       headers: { "idempotency-key": "prepare-retry-v4" } });
     expect((await waitForImport(app, prepared.json().importRequest.id)).state).toBe("failed");
@@ -354,8 +411,8 @@ describe("arXiv Paper Version review", () => {
       payload: { arxivUrl: "https://arxiv.org/abs/2608.00005v3" } });
     await waitForImport(app, imported.json().importRequest.id);
     latestVersion = 4;
-    const proposalId = (await app.inject({ method: "GET",
-      url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}` })).json().updateProposal.id;
+    const proposalId = (await app.inject({ method: "POST",
+      url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}/check-version` })).json().proposal.id;
     const prepared = await app.inject({ method: "POST", url: `/api/proposals/${encodeURIComponent(proposalId)}/prepare`,
       headers: { "idempotency-key": "prepare-manifest-conflict" } });
     await waitForImport(app, prepared.json().importRequest.id);
@@ -398,8 +455,8 @@ describe("arXiv Paper Version review", () => {
 
     latestVersion = 4;
     const interrupted = await createApp({ ...options, knowledgeWriteFailurePoint: "metadata-committed" });
-    const proposalId = (await interrupted.inject({ method: "GET",
-      url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}` })).json().updateProposal.id;
+    const proposalId = (await interrupted.inject({ method: "POST",
+      url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}/check-version` })).json().proposal.id;
     const prepared = await interrupted.inject({ method: "POST",
       url: `/api/proposals/${encodeURIComponent(proposalId)}/prepare`,
       headers: { "idempotency-key": "prepare-stale-recovery" } });

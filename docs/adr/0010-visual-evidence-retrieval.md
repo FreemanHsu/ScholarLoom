@@ -21,6 +21,14 @@ manifest-owned Paper Version source ID and 1-based page. Attempt ID and run epoc
 bound to the per-Attempt shim process and revalidated against SQLite on every call;
 there is no model-visible bearer, path, data root, or generic filesystem MCP surface.
 
+The host resolves the TypeScript loader to an absolute path and passes the per-Attempt
+binding explicitly in the MCP server environment, independently of Codex's inherited
+environment. Before starting the Agent, it probes initialize/tools-list from the frozen
+workspace and requires all three evidence tools. The server is also marked required in
+Codex so a later startup failure aborts execution. Capability failures use
+`discussion-capability-mcp-unavailable` and the existing retryable infrastructure-failure
+path; they must not become an ordinary citation-free answer.
+
 Visual MCP requires `approval_policy="never"` because noninteractive Codex otherwise
 cancels annotated read-only tool calls. This setting is accepted only together with
 the existing native filesystem/network profile and an exact certified CLI allowlist
@@ -36,6 +44,26 @@ PDF bytes on stdin. On macOS it runs under a Seatbelt profile denying network an
 writes and allowing reads only from the Node runtime, installed renderer modules, and
 the renderer entry file. PDF parsing, page/viewport checks, canvas allocation, and PNG
 encoding remain inside the child with time, memory, dimension, input, and output caps.
+
+On Linux, the same renderer child runs through the installed Codex native sandbox
+with a dedicated `scholarloom-renderer` profile. The profile denies root reads,
+network, and host writes, and grants read access only to the minimal system runtime,
+Node, the installed Codex runtime, renderer modules, and the renderer entry file.
+Its working directory is an already allowed renderer module, never a data root.
+Standard POSIX pipes carry PDF bytes and JSON output through the network-denied
+sandbox. The parent watches the combined RSS of the launcher and its descendants
+and terminates their process group on timeout, memory, or output-limit failure.
+Unsupported platforms or an unavailable sandbox fail closed.
+
+Linux native sandboxes may create writable private ancestor directories while
+materializing an otherwise restricted filesystem. Capability canaries verify that
+parent writes never reach the host, while sibling reads, workspace writes, and
+network access remain denied. The installed Codex runtime receives a separate
+read-only grant so the native sandbox can re-execute itself when installed outside
+system directories; credential and other home directories receive no such grant.
+Renderer integration tests verify deterministic PNG output, host-file preservation,
+sibling-read denial, loopback denial, and credential-environment scrubbing on each
+supported platform. Platform and isolation backend remain part of its fingerprint.
 
 Each Attempt may request four unique `(source,page)` pairs. Repeated inspection of the
 same pair is free but audited. A failed infrastructure render still consumes its unique

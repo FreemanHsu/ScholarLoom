@@ -11,14 +11,16 @@
 ## 1. Architectural outcome
 
 ScholarLoom v1 is a local-first modular monolith written in TypeScript and running
-as one long-lived Node.js process on the Mac mini. It serves the browser UI, owns the
+as one long-lived Node.js process on a macOS or Linux host. It serves the browser UI, owns the
 SQLite connection pool and KnowledgeWriter, schedules durable jobs, and launches
 bounded subprocesses for Codex CLI and Git.
 
 ```mermaid
 flowchart LR
-    Browser["Mac browser"] -->|"tailnet HTTPS/SSE"| Serve["Tailscale Serve"]
-    Serve -->|"127.0.0.1:3000"| Host["ScholarLoom process · Mac mini"]
+    Browser["Browser"] -->|"tailnet HTTPS/SSE"| Serve["Tailscale Serve"]
+    Browser -->|"explicitly approved LAN HTTP/SSE"| LAN["LAN reverse proxy"]
+    Serve -->|"loopback"| Host["ScholarLoom process"]
+    LAN -->|"loopback"| Host
 
     subgraph Host["Modular monolith"]
         Web["Web module"]
@@ -37,7 +39,7 @@ flowchart LR
     Jobs --> Arxiv["arXiv HTTPS"]
 ```
 
-There is one deployable process and one database. “Module” below means a deep
+There is one application process and one database. “Module” below means a deep
 module with a small interface, not a separately deployed service.
 
 ## 2. Selected technology shape
@@ -62,7 +64,7 @@ database, Redis, Docker, or a separate worker deployment.
 ## 3. Runtime topology and access
 
 The application listens only on `127.0.0.1` (default port `3000`) and rejects
-wildcard or non-loopback production binds. Tailscale Serve is the sole remote ingress:
+wildcard or non-loopback production binds. The default remote ingress is Tailscale Serve:
 it terminates tailnet HTTPS and proxies to the loopback listener. A representative
 setup is `tailscale serve --bg 3000`; the exact generated `.ts.net` URL is discovered
 from Tailscale rather than stored as application configuration.
@@ -73,9 +75,18 @@ ACLs and leaves one request-auth hook at the HTTP seam for a later application t
 If Tailscale identity headers are used later, they are trusted only on requests arriving
 through the loopback proxy, never from a directly exposed listener.
 
-The service is supervised by `launchd`. Startup verifies the loopback health endpoint
-and that `tailscale serve status` targets it; the process must not replace an occupied
-port. SSE emits a heartbeat every 20 seconds. Durable progress events have event IDs:
+An operator can explicitly enable the shared LAN ingress described in ADR 0017.
+A host-owned reverse proxy then binds a selected LAN address, accepts only the
+approved private client networks, and forwards to loopback. Without application
+login, permitted clients share the same knowledge, conversations, jobs, and Codex
+quota. Proxy identity is added narrowly to any loopback UID gate; credentials remain
+private to the application user. PDF Range requests pass through, and SSE buffering
+is disabled. A browser device does not need a persistent SSH tunnel in this mode.
+
+The service is supervised by `launchd` on macOS or `systemd` on Linux. Startup verifies
+the loopback health endpoint and the selected ingress configuration; the process
+must not replace an occupied port. LAN proxies wait for network readiness and the
+backend access rules. SSE emits a heartbeat every 20 seconds. Durable progress events have event IDs:
 clients resume with `Last-Event-ID`; if an event cannot be replayed they refresh the
 corresponding read model. A lost stream never implies that a Proposal was accepted or
 that a KnowledgeWriteRequest advanced.
@@ -525,6 +536,13 @@ Rules:
   which fail closed.
 - Timeouts send graceful termination, then force termination after a bounded grace
   period. Partial output never becomes active knowledge.
+- Every Codex process runs in its own process group, so cancellation, timeout, and
+  SIGKILL escalation also reach helpers it spawned. A cancellation that lands before
+  launch never starts the process. An early exit while the prompt is still being written
+  is reported through the exit status, not as a stream error.
+- A non-JSON stdout line or a failure while recording Activity fails only that Attempt
+  with a bounded code (`codex-jsonl-invalid` or `codex-activity-failed`). Stream
+  listeners never throw into the process.
 
 ## 7. HTTP interface
 
@@ -537,8 +555,8 @@ The Web module exposes use-case-shaped endpoints rather than CRUD for every tabl
 | GET | `/api/events?scope=...` | Stream durable progress over SSE |
 | POST | `/api/jobs/:id/retry` | Retry a failed or interrupted import as a new Job attempt |
 | GET | `/api/papers` | List Paper read models |
-| GET | `/api/papers/:id` | Load Paper workspace read model |
-| POST | `/api/papers/:id/check-version` | Resolve arXiv metadata and persist a fixed newer-version Proposal |
+| GET | `/api/papers/:id` | Load the saved Paper workspace without an external version lookup |
+| POST | `/api/papers/:id/check-version` | Resolve arXiv metadata and persist a fixed newer-version Proposal; called after the workspace opens or when the reader checks manually |
 | GET | `/api/papers/:id/repositories` | List current Repository Associations |
 | POST | `/api/papers/:id/repositories` | Idempotently add and confirm a manual GitHub root URL |
 | POST | `/api/papers/:id/repositories/:associationId/confirm` | Confirm a detected candidate and start materialization |
@@ -672,10 +690,18 @@ planned revision, expected pre-write hash, result hash, and phase.
 | Phase | Required durable state | Recovery rule |
 |---|---|---|
 | `reserved` | intent only | absent staged file → `failed` |
-| `staged` | staged file hash equals result hash | atomically rename, otherwise preserve and fail |
+| `staged` | staged file hash equals result hash | atomically rename; a missing staged file with no matching final file → `failed`; otherwise preserve and fail |
 | `renamed` | final file hash equals result hash | register revision metadata, ReviewDecision, and outbox idempotently |
 | `metadata-committed` | metadata and outbox exist | drain projection outbox |
 | `indexed` | projection update completed | mark intent `complete` |
+
+Startup recovery isolates intents. An intent that throws while advancing keeps its
+phase, records `error_code='recovery-error'`, is listed by diagnostics as
+`recoveryBlockedWrites`, and makes diagnostics unhealthy. It never prevents the
+application from starting; the next startup retries it. A deterministic intent that
+already passed `reserved` is resumed with its committed bytes rather than restaged, so
+a retry cannot regress its phase or conflict with its own target file. A `failed`
+intent may be restaged by an explicit retry.
 
 At every boundary a different final-file hash is an external edit: preserve it and
 create a non-activating reconciliation Proposal. A missing final file after metadata
@@ -710,8 +736,21 @@ SQLite settings:
   whether they return to `queued`.
 - Artifact integrity checks compare size and content hash before activation.
 - A diagnostic command reports schema version, stale projections, interrupted jobs,
-  missing files, invalid Markdown, and unwritable authoritative directories without
-  changing state.
+  missing files, invalid Markdown, recovery-blocked write intents, and unwritable
+  authoritative directories without changing state.
+- Unexpected HTTP failures return only `{ statusCode, code: "internal-error" }`. The
+  method, path, and error detail go to the server log, never to LAN clients.
+- Coordinator ticks, heartbeats, Activity recording, and background task promises
+  contain their own failures. Repeated failures of one source are logged at most once
+  a minute, and the next tick runs normally. An uncaught exception or unhandled
+  rejection still escaping that boundary is logged, triggers the normal graceful close
+  path (running work is marked interrupted), and exits non-zero so the supervisor
+  restarts into startup recovery.
+- The organization auto-accept coordinator re-evaluates pending Proposals only when its
+  change token moves: SQLite `data_version` (commits from other connections), its own
+  switch mutations, or the local day that resets the daily cap. An idle instance therefore
+  does not repeatedly re-read Paper manifests. Eligibility is calibrated per predicate
+  class from the owner's own review history (see the Paper Organization feature design).
 
 ## 10. Dependency direction
 

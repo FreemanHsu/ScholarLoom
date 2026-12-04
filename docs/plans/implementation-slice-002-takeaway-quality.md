@@ -47,14 +47,6 @@ be empty, and every surviving candidate is currently marked one-click eligible.
 The review surface displays one claim string, editing uses one unstructured browser
 prompt, and confirmed Markdown omits most of the canonical Takeaway template.
 
-The current production baseline reinforces that this is a product-contract failure:
-
-- 19 Papers;
-- 11 Takeaway Proposals;
-- 11 rejected;
-- zero accepted or confirmed Takeaways;
-- zero pending V1 Takeaway Proposals.
-
 The observed pattern is one Proposal per answer bullet. A coherent correction is often
 split into a framing sentence, a context-dependent supporting sentence, and an
 experimental detail. The parts may be locally correct, but only their integrated
@@ -414,8 +406,7 @@ the title.
 
 ## 9. Duplicate scope
 
-The production corpus currently contains zero confirmed Takeaways, so duplicate
-behavior remains deliberately small:
+Duplicate handling is Paper-scoped:
 
 - freeze the complete confirmed Paper-scoped corpus in the manifest;
 - allow Selection to return advisory `duplicateHints`;
@@ -433,8 +424,6 @@ Synthetic fixtures exercise duplicate outcomes before the real corpus grows.
 - Missing contract version reads as V1.
 - Existing knowledge is never silently regenerated, rewritten, or deleted.
 - Pending V1 Proposals would require structured V2 upgrade before acceptance.
-- Current production has zero pending V1 Takeaway Proposals, so no elaborate upgrade
-  workflow is built until the state exists.
 
 ## 11. Evaluation and release gate
 

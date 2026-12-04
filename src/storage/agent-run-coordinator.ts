@@ -14,6 +14,7 @@ import type { StorageLayout } from "./layout.js";
 import { PDF_RENDERER_FINGERPRINT, PdfPageRenderer } from "./pdf-page-renderer.js";
 import { VisualEvidenceStore } from "./visual-evidence-store.js";
 import { enqueueAutomaticDistillation } from "./takeaway-distillation.js";
+import { reportBackgroundFailure, runGuarded } from "../background-failure.js";
 
 type CoordinatorOptions = { concurrency?: number; hardTimeoutMs?: number; now?: () => Date;
   automaticDistillation?: boolean; agentExecutionMetadata?: AgentExecutionMetadataProvider };
@@ -209,6 +210,10 @@ export class AgentRunCoordinator {
   }
 
   #pump(): void {
+    runGuarded("agent-run.pump", () => this.#pumpOnce());
+  }
+
+  #pumpOnce(): void {
     if (this.#closed) return;
     while (this.#active.size < this.#concurrency) {
       const queued = this.#database.prepare(`SELECT j.id,j.run_epoch,j.input_json,a.conversation_id,a.user_message_id
@@ -224,7 +229,8 @@ export class AgentRunCoordinator {
           new Date(now.getTime() + 30_000).toISOString(), queued.id, queued.run_epoch).changes;
       if (!changed) continue;
       const controller = new AbortController();
-      const promise = this.#run(queued, controller).finally(() => {
+      const promise = this.#run(queued, controller)
+        .catch((error) => reportBackgroundFailure("agent-run.run", error)).finally(() => {
         this.#active.delete(queued.id);
         this.#pump();
       });
@@ -237,9 +243,10 @@ export class AgentRunCoordinator {
     const input = JSON.parse(attempt.input_json) as { content: string; contextSnapshotId: string };
     const started = this.#now().getTime();
     const timer = setTimeout(() => controller.abort(new Error("agent-hard-timeout")), this.#hardTimeoutMs);
-    const heartbeat = setInterval(() => this.#heartbeat(attempt.id, attempt.run_epoch), 5_000);
-    const convergence = setTimeout(() => this.#activity(attempt.id, attempt.run_epoch,
-      { type: "budget", text: "已进入 150 秒收敛窗口，正在整理可验证的最终结果" }), 150_000);
+    const heartbeat = setInterval(() => runGuarded("agent-run.heartbeat",
+      () => this.#heartbeat(attempt.id, attempt.run_epoch)), 5_000);
+    const convergence = setTimeout(() => runGuarded("agent-run.activity", () => this.#activity(attempt.id, attempt.run_epoch,
+      { type: "budget", text: "已进入 150 秒收敛窗口，正在整理可验证的最终结果" })), 150_000);
     try {
       const workspace = this.#workspaceBuilder.ensure(input.contextSnapshotId);
       const bound = this.#database.prepare(`UPDATE job_runs SET evidence_workspace_id=?,heartbeat_at=?
@@ -247,7 +254,8 @@ export class AgentRunCoordinator {
       if (!bound) return;
       const result = await this.runner.run({ attemptId: attempt.id, runEpoch: attempt.run_epoch,
         workspaceRoot: workspace.root, question: input.content, signal: controller.signal,
-        onActivity: (activity) => this.#activity(attempt.id, attempt.run_epoch, activity) });
+        onActivity: (activity) => runGuarded("agent-run.activity",
+          () => this.#activity(attempt.id, attempt.run_epoch, activity)) });
       this.#assertVisualInfraHealthy(attempt.id, attempt.run_epoch);
       if (!result.answer.trim() || result.answer.length > 12_000 || result.citations.length > 20) {
         throw new Error("codex-output-invalid");

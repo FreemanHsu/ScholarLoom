@@ -6,7 +6,7 @@ ScholarLoom 使用轻量的 trunk-based development。`main` 是唯一长期分�
 
 ## 分支职责
 
-- `main`：当前认可的生产基线，必须始终可运行、可恢复。
+- `main`：当前发布基线，必须始终可运行、可恢复。
 - `codex/<scope>`：一个明确目标对应一个分支，例如 `codex/backup-automation` 或
   `codex/fix-import-timeout`。
 - 分支合并后删除本地和远端副本；后续工作从更新后的 `main` 新建分支，不在已合并分支上
@@ -43,9 +43,7 @@ git push -u origin codex/<scope>
 ## 主线保护与紧急修复
 
 `main` 的仓库策略禁止 force push 和删除，使用线性历史，并要求通过 Pull Request 合并。
-个人项目允许零审批合并，但所有自动检查和 review conversation 必须先解决。GitHub 当前
-private repository 套餐不提供 branch protection，因此这些约束暂时由流程执行；升级支持
-branch protection 的套餐或将仓库改为 public 后，应立即启用平台强制保护。
+外部贡献者可以在 fork 中创建分支，向上游 `main` 提交 Pull Request。请说明用户能观察到的变化、复现步骤和实际执行的检查。截图或日志请隐去凭据、私有地址和个人知识内容。
 
 紧急修复仍从 `main` 创建 `codex/hotfix-<scope>`，完成与风险相称的验证后通过 Pull Request
 合并。只有 GitHub 或 Pull Request 机制不可用、且生产恢复不能等待时，仓库所有者才可采用

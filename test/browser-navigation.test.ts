@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { isCurrentKnowledgeRequest, knowledgePollingDisposition, paperHref, paperOrganizationHref, papersHref,
-  readBrowserRoute } from "../src/web/browser-navigation.js";
+import { directionHref, isCurrentKnowledgeRequest, knowledgePollingDisposition, paperHref,
+  papersHref, readBrowserRoute, reviewsHref } from "../src/web/browser-navigation.js";
 
 describe("browser navigation", () => {
   it("restores a Paper reading view from a direct URL", () => {
@@ -11,9 +11,11 @@ describe("browser navigation", () => {
     })).toEqual({
       name: "paper",
       paperId: "paper:fixture:2024:traceable",
+      tab: "summary",
       mode: "reading",
       conversationId: null,
       pdfOpen: true,
+      pdfClosed: false,
       page: 7,
       anchor: "evidence:claim:1",
       evidenceReceiptId: null,
@@ -29,17 +31,21 @@ describe("browser navigation", () => {
     })).toEqual({
       name: "paper",
       paperId: "paper:fixture",
+      tab: "knowledge",
       mode: "discussion",
       conversationId: "conversation:one",
       pdfOpen: true,
+      pdfClosed: false,
       page: 3,
       anchor: "evidence:3",
       evidenceReceiptId: null,
       repositoriesOpen: false,
       returnTo: null,
     });
+    // The pre-shell Knowledge mode URL opens the Knowledge tab.
     expect(readBrowserRoute({ pathname: "/papers/paper%3Afixture", search: "?mode=knowledge" })).toMatchObject({
-      mode: "knowledge",
+      tab: "knowledge",
+      mode: "reading",
       conversationId: null,
     });
     expect(paperHref("paper:fixture", { mode: "discussion", conversationId: "conversation:one",
@@ -63,8 +69,9 @@ describe("browser navigation", () => {
       pending: false,
       query: "",
       sort: "recent",
+      layout: "list",
     });
-    expect(readBrowserRoute({ pathname: "/reviews", search: "" })).toEqual({ name: "reviews" });
+    expect(readBrowserRoute({ pathname: "/reviews", search: "" })).toEqual({ name: "reviews", kind: "all", item: null });
     expect(readBrowserRoute({ pathname: "/settings", search: "" })).toEqual({ name: "settings" });
     expect(readBrowserRoute({ pathname: "/missing", search: "" })).toEqual({ name: "not-found" });
   });
@@ -99,6 +106,7 @@ describe("browser navigation", () => {
       pending: true,
       query: "GenCeption",
       sort: "recent",
+      layout: "list",
     });
     expect(papersHref({
       view: "all",
@@ -127,24 +135,49 @@ describe("browser navigation", () => {
     });
   });
 
-  it("round trips Paper Organization filters without cursor state", () => {
-    const href = paperOrganizationHref({
-      view: "attention",
-      section: "secondary",
-      direction: "topic:视频生成",
-      unclassified: true,
-      query: "视觉 表征",
+  it("round trips the grouped library layout", () => {
+    const href = papersHref({ view: "all", direction: null, domain: null, relation: "all",
+      pending: false, query: "", sort: "recent", layout: "grouped" });
+    expect(href).toBe("/papers?layout=grouped");
+    expect(readBrowserRoute(new URL(href, "http://localhost"))).toMatchObject({ name: "papers", layout: "grouped" });
+  });
+
+  it("opens a Research Direction page with a restorable tab", () => {
+    expect(directionHref("topic:world-action-models")).toBe("/directions/topic%3Aworld-action-models");
+    expect(directionHref("topic:world-action-models", "scope")).toBe("/directions/topic%3Aworld-action-models?tab=scope");
+    expect(readBrowserRoute({ pathname: "/directions/topic%3Aworld-action-models", search: "?tab=knowledge" })).toEqual({
+      name: "direction", topicId: "topic:world-action-models", tab: "knowledge",
     });
-    const url = new URL(href, "http://localhost");
-    expect(readBrowserRoute(url)).toEqual({
-      name: "paper-organization",
-      view: "attention",
-      section: "secondary",
-      direction: "topic:视频生成",
-      unclassified: true,
-      query: "视觉 表征",
+    expect(readBrowserRoute({ pathname: "/directions/topic%3Aa", search: "?tab=unknown" })).toMatchObject({ tab: "papers" });
+    expect(readBrowserRoute({ pathname: "/directions", search: "" })).toEqual({ name: "not-found" });
+  });
+
+  it("sends the former organization workspace to the review inbox", () => {
+    expect(readBrowserRoute({ pathname: "/papers/organize", search: "?view=attention&section=primary" }))
+      .toEqual({ name: "paper-organization" });
+  });
+
+  it("round trips the review inbox filter and selected item", () => {
+    const href = reviewsHref({ kind: "organization", item: "paper:fixture" });
+    expect(href).toBe("/reviews?kind=organization&item=paper%3Afixture");
+    expect(readBrowserRoute(new URL(href, "http://localhost"))).toEqual({
+      name: "reviews", kind: "organization", item: "paper:fixture",
     });
-    expect(url.searchParams.has("cursor")).toBe(false);
+    expect(reviewsHref({ kind: "all", item: null })).toBe("/reviews");
+    expect(readBrowserRoute({ pathname: "/reviews", search: "?kind=unknown" })).toMatchObject({ kind: "all" });
+  });
+
+  it("round trips the Paper tab and an explicitly closed PDF panel", () => {
+    const href = paperHref("paper:fixture", { tab: "versions", pdfOpen: false, pdfClosed: true, page: 1, anchor: null });
+    expect(href).toBe("/papers/paper%3Afixture?tab=versions&pdf=closed");
+    expect(readBrowserRoute(new URL(href, "http://localhost"))).toMatchObject({
+      tab: "versions", mode: "reading", pdfOpen: false, pdfClosed: true,
+    });
+    expect(paperHref("paper:fixture", { tab: "discussions", mode: "discussion", conversationId: null,
+      pdfOpen: false, page: 1, anchor: null })).toBe("/papers/paper%3Afixture?tab=discussions&mode=discussion");
+    expect(readBrowserRoute({ pathname: "/papers/paper%3Afixture", search: "?mode=discussion" }))
+      .toMatchObject({ mode: "discussion", conversationId: null, tab: "summary" });
+    expect(readBrowserRoute({ pathname: "/papers/paper%3Afixture", search: "?tab=unknown" })).toMatchObject({ tab: "summary" });
   });
 
   it("creates a stable encoded URL for a selected Evidence Anchor", () => {
@@ -180,21 +213,19 @@ describe("browser navigation", () => {
     })).toBe("/papers/paper%3Afixture?repositories=open");
   });
 
-  it("preserves only an organize-workspace return URL", () => {
+  it("preserves only a review-inbox return URL", () => {
     const href = paperHref("paper:fixture", {
       pdfOpen: false,
       page: 1,
       anchor: null,
-      returnTo: "/papers/organize?view=attention&section=primary",
+      returnTo: "/reviews?kind=organization&item=paper%3Afixture",
     });
-    expect(href).toBe("/papers/paper%3Afixture?return=%2Fpapers%2Forganize%3Fview%3Dattention%26section%3Dprimary");
-    expect(readBrowserRoute({
-      pathname: "/papers/paper%3Afixture",
-      search: "?return=%2Fpapers%2Forganize%3Fview%3Dattention",
-    })).toMatchObject({ returnTo: "/papers/organize?view=attention" });
-    expect(readBrowserRoute({
-      pathname: "/papers/paper%3Afixture",
-      search: "?return=https%3A%2F%2Fevil.example",
-    })).toMatchObject({ returnTo: null });
+    expect(href).toBe("/papers/paper%3Afixture?return=%2Freviews%3Fkind%3Dorganization%26item%3Dpaper%253Afixture");
+    expect(readBrowserRoute(new URL(href, "http://localhost")))
+      .toMatchObject({ returnTo: "/reviews?kind=organization&item=paper%3Afixture" });
+    for (const unsafe of ["https%3A%2F%2Fevil.example", "%2Freviews.evil", "%2Fpapers%2Forganize"]) {
+      expect(readBrowserRoute({ pathname: "/papers/paper%3Afixture", search: `?return=${unsafe}` }))
+        .toMatchObject({ returnTo: null });
+    }
   });
 });

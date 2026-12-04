@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { codexSandboxReadPaths, resolveCodexExecutable } from "../codex-runtime.js";
 
 export type FrozenPdfSource = {
   artifactId: string;
@@ -28,12 +29,14 @@ export const PDF_RENDERER_LIMITS = {
   outputLimitBytes: 28 * 1024 * 1024,
 } as const;
 
+const rendererIsolation = process.platform === "linux" ? "linux-codex" : "macos-seatbelt";
+
 const rendererIdentity = {
   name: "pdfjs-napi-canvas",
   version: "6.1.200+1.0.2",
   runtime: `node-${process.versions.node}`,
   platform: `${process.platform}-${process.arch}`,
-  isolation: "macos-seatbelt",
+  isolation: rendererIsolation,
   settings: PDF_RENDER_SETTINGS,
 };
 
@@ -52,7 +55,7 @@ export type PdfRenderResult = {
     rendererName: string;
     rendererVersion: string;
     rendererFingerprint: string;
-    isolation: "macos-seatbelt";
+    isolation: "macos-seatbelt" | "linux-codex";
     settings: typeof PDF_RENDER_SETTINGS;
   };
 };
@@ -70,38 +73,61 @@ export class PdfPageRenderer {
       sourceArtifactId: source.artifactId, sourceContentHash: source.contentHash, page: output.page,
       pageCount: output.pageCount, pixelWidth: output.pixelWidth, pixelHeight: output.pixelHeight,
       rendererName: rendererIdentity.name, rendererVersion: rendererIdentity.version,
-      rendererFingerprint: PDF_RENDERER_FINGERPRINT, isolation: "macos-seatbelt", settings: PDF_RENDER_SETTINGS,
+      rendererFingerprint: PDF_RENDERER_FINGERPRINT, isolation: rendererIsolation, settings: PDF_RENDER_SETTINGS,
     } };
   }
 }
 
 type ChildOutput = { page: number; pageCount: number; pixelWidth: number; pixelHeight: number; imageBase64: string };
 
-function runRendererChild(childPath: string, bytes: Buffer, page: number): Promise<ChildOutput> {
-  return new Promise((resolve, reject) => {
-    if (process.platform !== "darwin") return reject(new Error("renderer-isolation-unavailable"));
-    const require = createRequire(import.meta.url);
-    const nodeExecutable = realpathSync(process.execPath);
-    const nodeRuntimeRoot = dirname(dirname(nodeExecutable));
-    const rendererModuleRoots = [dirname(require.resolve("pdfjs-dist/package.json")),
-      join(dirname(require.resolve("@napi-rs/canvas/package.json")), "..")];
+export function createRendererSandbox(childPath: string): { command: string; args: string[]; env: NodeJS.ProcessEnv; cwd: string } {
+  if (process.platform !== "darwin" && process.platform !== "linux") throw new Error("renderer-isolation-unavailable");
+  childPath = realpathSync(childPath);
+  const require = createRequire(import.meta.url);
+  const nodeExecutable = realpathSync(process.execPath);
+  const nodeRuntimeRoot = dirname(dirname(nodeExecutable));
+  const rendererModuleRoots = [dirname(require.resolve("pdfjs-dist/package.json")),
+    join(dirname(require.resolve("@napi-rs/canvas/package.json")), "..")];
+  const nodeArgs = [nodeExecutable, "--max-old-space-size=384", childPath];
+  const env = { PATH: `${dirname(nodeExecutable)}:/usr/local/bin:/usr/bin:/bin`, LANG: "C", LC_ALL: "C", OPENSSL_CONF: "/dev/null" };
+  if (process.platform === "darwin") {
     const profile = seatbeltProfile([nodeRuntimeRoot, ...rendererModuleRoots, childPath,
       ...linkedRuntimeLibraries(nodeExecutable, nodeRuntimeRoot)]);
-    const child = spawn("/usr/bin/sandbox-exec", ["-p", profile, nodeExecutable,
-      "--max-old-space-size=384", childPath, String(page)], {
-      cwd: dirname(childPath), env: { PATH: "/usr/bin:/bin", LANG: "C", LC_ALL: "C", OPENSSL_CONF: "/dev/null" },
+    return { command: "/usr/bin/sandbox-exec", args: ["-p", profile, ...nodeArgs], env, cwd: dirname(childPath) };
+  }
+  const codex = resolveCodexExecutable();
+  const readPaths = [...new Set([nodeRuntimeRoot, ...codexSandboxReadPaths(codex), ...rendererModuleRoots, childPath])];
+  const reads = readPaths.map((path) => `${JSON.stringify(path)}="read"`).join(",");
+  const cwd = rendererModuleRoots[0]!;
+  const profile = `permissions.scholarloom-renderer={extends=":read-only",filesystem={":root"="deny",":minimal"="read",":workspace_roots"={"."="read"},${reads}},network={enabled=false}}`;
+  // POSIX pipes keep Node stdio compatible with the network-denied Linux sandbox.
+  return { command: codex, args: ["sandbox", "-c", 'default_permissions="scholarloom-renderer"',
+    "-c", profile, "-P", "scholarloom-renderer", "-C", cwd, "--", "/bin/bash", "-o", "pipefail", "-c",
+    'cat | "$@" | cat', "renderer", ...nodeArgs], env, cwd };
+}
+
+function runRendererChild(childPath: string, bytes: Buffer, page: number): Promise<ChildOutput> {
+  return new Promise((resolve, reject) => {
+    const launch = createRendererSandbox(childPath);
+    const child = spawn(launch.command, [...launch.args, String(page)], {
+      cwd: launch.cwd, env: launch.env, detached: process.platform === "linux",
       stdio: ["pipe", "pipe", "pipe"],
     });
+    const kill = () => {
+      if (process.platform === "linux" && child.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); return; } catch { /* The process group may already have exited. */ }
+      }
+      child.kill("SIGKILL");
+    };
     let forcedFailure: string | null = null;
-    const timeout = setTimeout(() => { forcedFailure = "renderer-timeout"; child.kill("SIGKILL"); },
+    const timeout = setTimeout(() => { forcedFailure = "renderer-timeout"; kill(); },
       PDF_RENDERER_LIMITS.timeoutMs);
     const rssWatchdog = setInterval(() => {
       if (!child.pid) return;
-      const result = spawnSync("/bin/ps", ["-o", "rss=", "-p", String(child.pid)], { encoding: "utf8", timeout: 500 });
-      const rssKib = Number.parseInt(result.stdout.trim(), 10);
+      const rssKib = rendererMemoryKiB(child.pid);
       if (Number.isFinite(rssKib) && rssKib > PDF_RENDERER_LIMITS.memoryLimitMiB * 1024) {
         forcedFailure = "renderer-memory-limit";
-        child.kill("SIGKILL");
+        kill();
       }
     }, 250);
     const stdout: Buffer[] = [];
@@ -110,11 +136,12 @@ function runRendererChild(childPath: string, bytes: Buffer, page: number): Promi
       stdoutBytes += chunk.length;
       if (stdoutBytes > PDF_RENDERER_LIMITS.outputLimitBytes) {
         forcedFailure = "renderer-output-limit";
-        child.kill("SIGKILL");
+        kill();
       }
       else stdout.push(chunk);
     });
     child.stderr.resume();
+    child.stdin.on("error", () => { /* A failed sandbox launch is reported through the child exit. */ });
     child.on("error", (error) => { clearTimeout(timeout); clearInterval(rssWatchdog); reject(error); });
     child.on("close", (code, signal) => {
       clearTimeout(timeout);
@@ -128,6 +155,26 @@ function runRendererChild(childPath: string, bytes: Buffer, page: number): Promi
     });
     child.stdin.end(bytes);
   });
+}
+
+function rendererMemoryKiB(pid: number): number {
+  if (process.platform !== "linux") {
+    const result = spawnSync("/bin/ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf8", timeout: 500 });
+    return Number.parseInt(result.stdout.trim(), 10);
+  }
+  const result = spawnSync("/bin/ps", ["-e", "-o", "pid=,ppid=,rss="], { encoding: "utf8", timeout: 500 });
+  const rows = result.stdout.trim().split("\n").map((line) => line.trim().split(/\s+/).map(Number));
+  const descendants = new Set([pid]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [child, parent] of rows) {
+      if (child !== undefined && parent !== undefined && descendants.has(parent) && !descendants.has(child)) {
+        descendants.add(child); changed = true;
+      }
+    }
+  }
+  return rows.reduce((sum, [child, , rss]) => sum + (child !== undefined && descendants.has(child) ? rss ?? 0 : 0), 0);
 }
 
 function seatbeltProfile(readPaths: string[]): string {

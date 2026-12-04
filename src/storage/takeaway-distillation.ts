@@ -18,6 +18,7 @@ import {
   type AgentExecutionMetadataProvider,
 } from "../agent/agent-configuration.js";
 import type { StorageLayout } from "./layout.js";
+import { reportBackgroundFailure, runGuarded } from "../background-failure.js";
 
 type Trigger = "automatic" | "explicit-save";
 type DistillationOptions = { concurrency?: number; hardTimeoutMs?: number; now?: () => Date;
@@ -260,6 +261,10 @@ export class TakeawayDistillationCoordinator {
   }
 
   #pump(): void {
+    runGuarded("takeaway-distillation.pump", () => this.#pumpOnce());
+  }
+
+  #pumpOnce(): void {
     if (this.#closed) return;
     while (this.#active.size < this.#concurrency) {
       const queued = this.#database.prepare(`SELECT j.id,j.run_epoch,d.manifest_id
@@ -274,7 +279,9 @@ export class TakeawayDistillationCoordinator {
           queued.id, queued.run_epoch).changes;
       if (!changed) continue;
       const controller = new AbortController();
-      const promise = this.#run(queued, controller).finally(() => { this.#active.delete(queued.id); this.#pump(); });
+      const promise = this.#run(queued, controller)
+        .catch((error) => reportBackgroundFailure("takeaway-distillation.run", error))
+        .finally(() => { this.#active.delete(queued.id); this.#pump(); });
       this.#active.set(queued.id, { controller, promise });
     }
   }
@@ -282,19 +289,20 @@ export class TakeawayDistillationCoordinator {
   async #run(run: { id: string; run_epoch: number; manifest_id: string }, controller: AbortController): Promise<void> {
     const started = this.#now().getTime();
     const timer = setTimeout(() => controller.abort(new Error("distillation-hard-timeout")), this.#hardTimeoutMs);
-    const heartbeat = setInterval(() => {
+    const heartbeat = setInterval(() => runGuarded("takeaway-distillation.heartbeat", () => {
       const now = this.#now();
       this.#database.prepare(`UPDATE job_runs SET heartbeat_at=?,lease_expires_at=?
         WHERE id=? AND state='running' AND run_epoch=?`).run(now.toISOString(),
           new Date(now.getTime() + 30_000).toISOString(), run.id, run.run_epoch);
-    }, 10_000);
+    }), 10_000);
     heartbeat.unref();
     try {
       const manifest = JSON.parse((this.#database.prepare("SELECT manifest_json FROM takeaway_distillation_manifests WHERE id=?")
         .pluck().get(run.manifest_id) as string)) as FrozenDistillationContext;
       const material = this.#loadAndVerifyMaterial(manifest);
       const result = await this.runner.select({ context: manifest, material, signal: controller.signal,
-        onActivity: (activity) => this.#activity(run.id, run.run_epoch, activity) });
+        onActivity: (activity) => runGuarded("takeaway-distillation.activity",
+          () => this.#activity(run.id, run.run_epoch, activity)) });
       const selection = validateSelection(result.selection, manifest);
       this.#commitSuccess(run, manifest, selection, result.usage, this.#now().getTime() - started);
     } catch (error) {

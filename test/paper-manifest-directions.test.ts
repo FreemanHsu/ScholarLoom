@@ -22,7 +22,8 @@ async function fixture() {
   const font = await document.embedFont(StandardFonts.Helvetica);
   document.addPage().drawText("Video prediction for robot actions.", { font, size: 12 });
   const bytes = await document.save();
-  const options = { storageLayout, paperSource: {
+  const clock = { now: () => new Date("2026-10-29T00:00:00.000Z") };
+  const options = { storageLayout, clock, paperSource: {
     async resolve(arxivId: string) {
       return { arxivId, latestVersion, title: "Organized Version Fixture", authors: ["Ada Fixture"], year: 2026 };
     },
@@ -72,8 +73,8 @@ describe("Paper manifest direction serialization", () => {
     const f = await fixture();
     try {
       f.nextVersion();
-      const workspace = await f.app.inject({ method: "GET", url: `/api/papers/${encodeURIComponent(f.paperId)}` });
-      const proposalId = workspace.json().updateProposal.id;
+      const check = await f.app.inject({ method: "POST", url: `/api/papers/${encodeURIComponent(f.paperId)}/check-version` });
+      const proposalId = check.json().proposal.id;
       const prepared = await f.app.inject({ method: "POST", url: `/api/proposals/${encodeURIComponent(proposalId)}/prepare`,
         headers: { "idempotency-key": "prepare-organized-v4" } });
       expect(prepared.statusCode, prepared.body).toBe(202);

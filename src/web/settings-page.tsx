@@ -4,24 +4,24 @@ import type { SettingsSnapshot } from "../settings/settings-snapshot.js";
 
 export function SettingsPage({ snapshot, error }: { snapshot: SettingsSnapshot | null; error: string | null }) {
   if (!snapshot && error) {
-    return <main className="page-state"><span className="eyebrow">SETTINGS UNAVAILABLE</span>
+    return <main className="page-state">
       <h1>无法读取系统配置</h1><p>{error}</p></main>;
   }
   if (!snapshot) {
-    return <main className="page-state loading-state"><span className="eyebrow">READ-ONLY SETTINGS</span>
+    return <main className="page-state loading-state">
       <h1>正在读取配置…</h1></main>;
   }
 
   const { overview, system } = snapshot;
   return <main className="page settings-page">
     <header className="settings-hero">
-      <div><span className="eyebrow">READ-ONLY SETTINGS</span><h1>系统配置</h1>
+      <div><h1>系统配置</h1>
         <p>这里展示 ScholarLoom 实际使用的 Agent 配置、Prompt contract 与运行限制。</p></div>
       <span className="read-only-badge">只读</span>
     </header>
 
     <section className="settings-section" aria-labelledby="settings-overview">
-      <div className="settings-section-heading"><div><span>OVERVIEW</span><h2 id="settings-overview">运行概览</h2></div>
+      <div className="settings-section-heading"><div><h2 id="settings-overview">运行概览</h2></div>
         <small>配置载入于 {formatDate(snapshot.loadedAt)}</small></div>
       <div className="settings-overview-grid">
         <OverviewCard label="ScholarLoom 版本" value={overview.applicationVersion}
@@ -50,14 +50,14 @@ export function SettingsPage({ snapshot, error }: { snapshot: SettingsSnapshot |
     </section>
 
     <section className="settings-section" aria-labelledby="settings-agents">
-      <div className="settings-section-heading"><div><span>AGENT REGISTRY</span><h2 id="settings-agents">Agents</h2></div>
+      <div className="settings-section-heading"><div><h2 id="settings-agents">Agents</h2></div>
         <small>配置值与执行值来自同一 Registry</small></div>
       <div className="agent-config-list">{snapshot.agents.map((agent) =>
         <AgentConfigurationCard key={agent.taskKind} agent={agent} />)}</div>
     </section>
 
     <section className="settings-section" aria-labelledby="settings-system">
-      <div className="settings-section-heading"><div><span>SYSTEM LIMITS</span><h2 id="settings-system">系统与安全</h2></div>
+      <div className="settings-section-heading"><div><h2 id="settings-system">系统与安全</h2></div>
         <small>只展示应用白名单内的配置</small></div>
       <div className="system-config-grid">
         <SystemCard title="PDF 获取">
@@ -110,10 +110,10 @@ function AgentConfigurationCard({ agent }: { agent: SettingsSnapshot["agents"][n
     <header><div><span className="agent-task-kind">{agent.taskKind}</span><h3>{agent.displayName}</h3></div>
       <span className={`agent-status status-${agent.status}`}>{agentStatusLabel(agent.status)}</span></header>
     <div className="agent-config-primary">
-      <div><span>MODEL</span><strong>{agent.effective.model}</strong></div>
-      <div><span>THINKING BUDGET</span><strong>{agent.effective.reasoningEffort}</strong></div>
-      <div><span>TIMEOUT</span><strong>{formatDuration(agent.execution.timeoutMs)}</strong></div>
-      <div><span>CONCURRENCY</span><strong>{agent.execution.concurrency ?? "按调用"}</strong></div>
+      <div><span>模型</span><strong>{agent.effective.model}</strong></div>
+      <div><span>推理强度</span><strong>{agent.effective.reasoningEffort}</strong></div>
+      <div><span>超时</span><strong>{formatDuration(agent.execution.timeoutMs)}</strong></div>
+      <div><span>并发</span><strong>{agent.execution.concurrency ?? "按调用"}</strong></div>
     </div>
     <div className="agent-policy-row">
       <span>网络禁用</span><span>{agent.execution.workspace === "frozen-evidence" ? "冻结 Evidence Workspace" : "临时只读 Workspace"}</span>

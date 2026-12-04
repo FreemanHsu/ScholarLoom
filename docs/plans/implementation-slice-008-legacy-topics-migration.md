@@ -17,15 +17,7 @@ or switch ScholarLoom to a migrated root. A migrated root becomes eligible for
 owner-controlled cutover only after snapshot verification, parser validation,
 catalog rebuild, and SQLite diagnostics all pass.
 
-The production inventory performed before this design found 29 Paper manifests.
-All 29 contain `topics: []`; none contains a non-empty or malformed `topics:` value,
-and none currently contains `aliases:` or `directions:`. Only aggregate shape
-counts are recorded here; production paths, titles, IDs, authors, and Markdown
-content are not review material.
-
-Therefore the current production vault needs no semantic assignment migration.
-The tooling remains necessary so the conclusion is reproducible and future
-non-empty legacy values fail closed instead of being silently interpreted.
+The inventory classifies legacy shapes before a migration plan can be applied.
 
 ## 2. Authority and safety boundary
 
@@ -170,7 +162,7 @@ Execution is a sequential Paper loop. It has no parallelism or separate batch
 coordinator. An interrupted `applying` member is reconciled by checking the KWR and
 manifest effect before retry, exactly like Slice 007.
 
-For the observed all-empty production inventory, execution is a verified no-op:
+For an all-empty inventory, execution is a verified no-op:
 the destination is still restored and validated, but no Paper KWR or Markdown
 rewrite is created.
 
@@ -236,7 +228,7 @@ machine-readable JSON, and distinct exit codes for:
 ## 10. Acceptance
 
 - no legacy value is inferred as Primary or Secondary;
-- the observed production inventory is reproducibly classified as 29 empty lists;
+- an all-empty fixture is classified as empty lists;
 - unknown/malformed shapes fail closed;
 - missing mappings make a plan non-executable;
 - source drift invalidates a plan before any destination is created;
@@ -263,14 +255,7 @@ machine-readable JSON, and distinct exit codes for:
 
 Implemented on 2026-07-31.
 
-- Production read-only inventory reproduced 29 `empty-sequence`, zero non-empty,
-  scalar, map, null, inert, or malformed Paper `topics:` values. Its report and
-  path-bearing plan remain under `/tmp`, outside the repository.
-- The resulting production plan is executable with 29 unchanged, zero
-  canonicalize, and zero unresolved entries. Production runtime was observed
-  active, so no service stop, production snapshot, migrated copy, or cutover was
-  attempted.
-- Synthetic copy-first rehearsals cover the current all-empty no-op and a non-empty
+- Synthetic copy-first rehearsals cover an all-empty no-op and a non-empty
   explicit mapping. They verify source byte identity, preserved legacy `topics:`,
   canonical `directions:`, inert re-inventory, KWR materialization, and verified
   destination snapshots.

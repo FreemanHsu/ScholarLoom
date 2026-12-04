@@ -1,11 +1,11 @@
-import { isTerminalImportJobState, parseImportJobState, type ImportJobError, type ImportJobState } from "../domain/import-job.js";
+import { isTerminalImportJobState, parseImportJobState, type ImportActivity, type ImportJobError, type ImportJobState } from "../domain/import-job.js";
 
 export type { ImportJobState } from "../domain/import-job.js";
 
-type ImportProgress = { state: ImportJobState; error: ImportJobError | null };
+type ImportProgress = { state: ImportJobState; error: ImportJobError | null; activity?: ImportActivity; paperId?: string | null };
 
 export interface ImportProgressAdapter {
-  subscribe(importId: string, onProgress: (progress: ImportProgress) => void): () => void;
+  subscribe(importId: string, onChange: () => void): () => void;
   read(importId: string): Promise<ImportProgress>;
   repeat(callback: () => Promise<void>): () => void;
 }
@@ -20,13 +20,15 @@ function describeImportFailure(error: ImportJobError): string {
 
 export function createImportMonitor(adapter: ImportProgressAdapter) {
   return {
-    wait(importId: string, onProgress: (state: ImportJobState) => void): Promise<void> {
+    wait(importId: string, onProgress: (progress: ImportProgress) => void): Promise<void> {
       return new Promise((resolve, reject) => {
         let settled = false;
+        let checking = false;
         const cleanup: Array<() => void> = [];
-        const finish = ({ state, error }: ImportProgress) => {
+        const finish = (progress: ImportProgress) => {
           if (settled) return;
-          onProgress(state);
+          const { state, error } = progress;
+          onProgress(progress);
           if (!isTerminalImportJobState(state)) return;
           settled = true;
           cleanup.forEach((stop) => stop());
@@ -36,11 +38,14 @@ export function createImportMonitor(adapter: ImportProgressAdapter) {
           else reject(new Error(error ? describeImportFailure(error) : "导入失败，请重试"));
         };
         const checkStatus = async () => {
+          if (settled || checking) return;
+          checking = true;
           try { finish(await adapter.read(importId)); }
           catch { /* A transient status failure must not turn a durable import into a failure. */ }
+          finally { checking = false; }
         };
 
-        const unsubscribe = adapter.subscribe(importId, finish);
+        const unsubscribe = adapter.subscribe(importId, checkStatus);
         cleanup.push(unsubscribe);
         if (settled) unsubscribe();
         const stopPolling = adapter.repeat(checkStatus);
@@ -53,24 +58,21 @@ export function createImportMonitor(adapter: ImportProgressAdapter) {
 }
 
 const browserAdapter: ImportProgressAdapter = {
-  subscribe(importId, onState) {
+  subscribe(importId, onChange) {
     const events = new EventSource(`/api/events?scope=${encodeURIComponent(importId)}`);
-    events.addEventListener("job-progress", (event) => {
-      try {
-        const job = JSON.parse((event as MessageEvent).data) as { state?: unknown; error?: ImportJobError | null };
-        const state = parseImportJobState(job.state);
-        if (state) onState({ state, error: job.error ?? null });
-      } catch { /* Ignore malformed events and let status polling remain authoritative. */ }
-    });
+    // A reconnect can replay terminal events from older attempts. Read the current attempt on each notification.
+    events.addEventListener("job-progress", onChange);
     return () => events.close();
   },
   async read(importId) {
     const response = await fetch(`/api/imports/${encodeURIComponent(importId)}`);
     if (!response.ok) throw new Error("import-status-unavailable");
-    const status = await response.json() as { jobs?: Array<{ jobType?: string; state?: unknown; error?: ImportJobError | null }> };
+    const status = await response.json() as { importRequest?: { paperId?: string | null };
+      jobs?: Array<{ jobType?: string; state?: unknown; error?: ImportJobError | null; activity?: ImportActivity }> };
     const job = status.jobs?.filter((candidate) => candidate.jobType === "paper-import").at(-1);
     const parsed = parseImportJobState(job?.state);
-    if (parsed) return { state: parsed, error: job?.error ?? null };
+    if (parsed) return { state: parsed, error: job?.error ?? null, paperId: status.importRequest?.paperId ?? null,
+      ...(job?.activity ? { activity: job.activity } : {}) };
     throw new Error("import-status-invalid");
   },
   repeat(callback) {

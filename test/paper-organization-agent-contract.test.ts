@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   PAPER_ORGANIZATION_DECISION_VERSION,
   createPaperOrganizationSchema,
+  normalizePaperOrganizationAgentResult,
   validatePaperOrganizationAgentResult,
   validatePaperOrganizationDecision,
   type PaperOrganizationManifest,
@@ -91,6 +92,22 @@ describe("Paper Organization Agent contract", () => {
       ...result,
       primary: { ...result.primary, recommendedTopicId: "topic:invented" },
     }, manifest, [direction])).toThrow("organization-agent-primary-invalid");
+  });
+
+  it("drops an Alias that merely repeats the Paper title instead of failing the run", () => {
+    const base = { coreProblem: "问题", mainContribution: "贡献", usage: {
+      status: "unavailable" as const, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 } };
+    const titled = normalizePaperOrganizationAgentResult({ ...base, alias: { outcome: "proposal", candidates: [
+      { name: " Video  Models Learn  Vision ", kind: "method-name", preferred: true, rationale: "就是标题。" },
+    ] } }, manifest);
+    expect(titled.alias).toEqual({ outcome: "not-needed", candidates: [] });
+    expect(() => validatePaperOrganizationAgentResult(titled, { ...manifest, requestedSections: ["alias"] }, [direction]))
+      .not.toThrow();
+    const mixed = normalizePaperOrganizationAgentResult({ ...base, alias: { outcome: "proposal", candidates: [
+      { name: "video models learn vision", kind: "method-name", preferred: false, rationale: "标题。" },
+      { name: "FixLoom", kind: "model-name", preferred: true, rationale: "模型名。" },
+    ] } }, manifest);
+    expect(mixed.alias?.candidates.map((candidate) => candidate.name)).toEqual(["FixLoom"]);
   });
 
   it("requires a versioned exact decision payload", () => {

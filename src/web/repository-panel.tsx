@@ -29,7 +29,7 @@ export function RepositoryPanel(props: {
     if (event.target === event.currentTarget) props.onClose();
   }}>
     <section className="repository-panel" role="dialog" aria-modal="true" aria-labelledby="repository-panel-title">
-      <header><div><span className="eyebrow">REPOSITORY ASSOCIATIONS</span>
+      <header><div>
         <h2 id="repository-panel-title">代码仓库</h2></div>
         <button type="button" aria-label="关闭代码仓库面板" onClick={props.onClose}>×</button></header>
       <p className="repository-context-note">这里显示 Paper 当前关联；已冻结 Conversation 的 Repository Snapshot 不会随此列表改变。</p>

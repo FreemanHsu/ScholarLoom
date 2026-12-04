@@ -13,7 +13,10 @@ and monotonic recovery phase. Summary intents additionally retain their planned 
 bytes so an explicit retry can rebuild a missing staged Summary without rerunning the
 Agent. Recovery rolls forward only when hashes prove it cannot overwrite a later
 external edit. Other valid files become non-activating reconciliation Proposals;
-missing files become scoped integrity incidents.
+missing files become scoped integrity incidents. Startup recovery is isolated per
+intent. One intent that cannot advance, such as a staged file lost to `git clean` or a
+power cut, is marked failed or recovery-blocked and reported by diagnostics. It does
+not stop the application from starting for every other intent and user.
 
 The MVP Entry Agent has no access to the shared Paper-working FTS corpus. It queries a
 separate curated-only FTS projection in the same SQLite database, fed by the index

@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 
 import type Database from "better-sqlite3";
 import type { EpistemicStatus, TakeawayKind } from "../agent/takeaway-distillation.js";
+import { reportBackgroundFailure } from "../background-failure.js";
 
 type KnowledgeWritePorts = {
   now(): Date;
@@ -19,7 +20,7 @@ type KnowledgeWritePorts = {
 };
 
 export type OrganizationWriteCommand = {
-  requestType: "paper-organization" | "direction-taxonomy";
+  requestType: "paper-organization" | "direction-taxonomy" | "paper-metadata";
   targetPath: string;
   markdown: string;
   expectedHash: string | null;
@@ -29,6 +30,7 @@ export type OrganizationWriteCommand = {
   response: unknown;
   paperId?: string;
   topicId?: string;
+  paperMetadata?: { title: string; authors: string[]; year: number };
 };
 
 export class KnowledgeWriter {
@@ -45,18 +47,33 @@ export class KnowledgeWriter {
         staged_path: string;
     }>;
     for (const row of rows) {
-      if (row.request_type === "paper-organization" || row.request_type === "direction-taxonomy") {
-        this.advanceOrganization(row.id);
-      }
-      else if (row.request_type === "takeaway") this.advanceTakeaway(row.id);
-      else if (row.phase === "reserved" && !this.ports.stagedFileExists(row.staged_path)) {
-        this.database.prepare(`UPDATE knowledge_write_requests
-          SET phase='failed',error_code='staged-file-missing',updated_at=? WHERE id=?`)
+      // One unrecoverable intent must not keep the whole application from starting. The intent keeps its
+      // phase so a later restart can resume it once the environment is fixed; diagnostics report it.
+      try {
+        this.recoverWrite(row);
+        this.database.prepare(`UPDATE knowledge_write_requests SET error_code=NULL
+          WHERE id=? AND error_code='recovery-error' AND phase NOT IN ('failed','conflicted')`).run(row.id);
+      } catch (error) {
+        reportBackgroundFailure(`knowledge-write.recover:${row.id}`, error);
+        this.database.prepare(`UPDATE knowledge_write_requests SET error_code='recovery-error',updated_at=?
+          WHERE id=? AND phase NOT IN ('complete','failed','conflicted')`)
           .run(this.ports.now().toISOString(), row.id);
       }
-      else if (row.request_type === "summary") this.ports.advanceSummary(row.id);
-      else if (row.request_type === "paper-manifest") this.ports.advancePaperManifest(row.id);
     }
+  }
+
+  private recoverWrite(row: { id: string; request_type: string; phase: string; staged_path: string }): void {
+    if (["paper-organization", "direction-taxonomy", "paper-metadata"].includes(row.request_type)) {
+      this.advanceOrganization(row.id);
+    }
+    else if (row.request_type === "takeaway") this.advanceTakeaway(row.id);
+    else if (row.phase === "reserved" && !this.ports.stagedFileExists(row.staged_path)) {
+      this.database.prepare(`UPDATE knowledge_write_requests
+        SET phase='failed',error_code='staged-file-missing',updated_at=? WHERE id=?`)
+        .run(this.ports.now().toISOString(), row.id);
+    }
+    else if (row.request_type === "summary") this.ports.advanceSummary(row.id);
+    else if (row.request_type === "paper-manifest") this.ports.advancePaperManifest(row.id);
   }
 
   commitOrganization(command: OrganizationWriteCommand): void {
@@ -178,6 +195,15 @@ export class KnowledgeWriter {
           WHERE proposal_type='reconciliation' AND review_status='pending'
             AND (json_extract(payload_json,'$.writeId')=?
               OR json_extract(payload_json,'$.targetPath')=?)`).run(now, writeId, payload.targetPath);
+        if (payload.paperMetadata && payload.paperId) {
+          const { title, authors, year } = payload.paperMetadata;
+          this.database.prepare("UPDATE papers SET title=? WHERE id=?").run(title, payload.paperId);
+          this.database.prepare(`UPDATE paper_versions SET metadata_json=json_set(coalesce(metadata_json,'{}'),
+            '$.title',?,'$.authors',json(?),'$.year',?) WHERE paper_id=? AND id=(SELECT current_version_id FROM papers WHERE id=?)`)
+            .run(title, JSON.stringify(authors), year, payload.paperId, payload.paperId);
+          this.database.prepare(`UPDATE paper_external_identities SET metadata_json=json_set(metadata_json,
+            '$.authors',json(?),'$.year',?) WHERE paper_id=?`).run(JSON.stringify(authors), year, payload.paperId);
+        }
         this.database.prepare(`INSERT INTO index_outbox(projection,source_id,operation,state,created_at)
           VALUES ('paper-catalog',?,'upsert','pending',?)
           ON CONFLICT(projection,source_id,operation) DO UPDATE
@@ -238,7 +264,7 @@ export class KnowledgeWriter {
     })();
   }
 
-  commitTakeaway(command: { paperId: string; paperTitle: string; proposalId: string; idempotencyKey: string;
+  commitTakeaway(command: { paperId: string; paperDirectory: string; proposalId: string; idempotencyKey: string;
     action: "accept" | "edit-and-accept"; title: string; kind: TakeawayKind; claim: string;
     epistemicStatus: EpistemicStatus; evidenceRationale: string; caveat: string | null; receiptIds: string[];
     contractVersion: string; sourceMessageId: string; distillationJobRunId: string; trigger: string;
@@ -251,8 +277,7 @@ export class KnowledgeWriter {
     const slug = command.title.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, "-").slice(0, 48).replace(/-$/, "") || "takeaway";
     const takeawayId = `takeaway:${command.paperId}:${createHash("sha256").update(command.proposalId).digest("hex").slice(0, 12)}`;
     const revisionId = `${takeawayId}:r1`;
-    const paperSlug = command.paperTitle.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-    const relativePath = join("library", "papers", paperSlug, "takeaways", `${slug}-${takeawayId.slice(-8)}.md`);
+    const relativePath = join(command.paperDirectory, "takeaways", `${slug}-${takeawayId.slice(-8)}.md`);
     const receipts = command.receiptIds.map((id) => this.database.prepare(`SELECT id,evidence_kind,source_id,
       source_revision,locator_json FROM all_evidence_receipts WHERE id=? AND message_id=? AND verification_status='verified'`)
       .get(id, command.sourceMessageId) as { id: string; evidence_kind: string; source_id: string;
@@ -282,10 +307,27 @@ export class KnowledgeWriter {
       idempotencyKey: command.idempotencyKey, claim: command.claim, title: command.title,
       receiptIds: command.receiptIds, structured,
       takeawayId, revisionId, relativePath, hash, now, body };
-    this.database.prepare(`INSERT INTO knowledge_write_requests
-      (id,request_type,target_path,staged_path,result_hash,phase,created_at,updated_at,payload_json)
-      VALUES (?,'takeaway',?,?,?,'reserved',?,?,?) ON CONFLICT(id) DO NOTHING`)
-      .run(writeId, relativePath, `${relativePath}.staged`, hash, now, now, JSON.stringify(writePayload));
+    const existing = this.database.prepare("SELECT phase,payload_json FROM knowledge_write_requests WHERE id=?")
+      .get(writeId) as { phase: string; payload_json: string } | undefined;
+    if (existing && !["reserved", "failed", "conflicted"].includes(existing.phase)) {
+      // The intent is deterministic per Proposal. Once its bytes are staged, resume with them instead of
+      // restaging new Markdown, which would regress the phase and conflict with its own target file.
+      if (existing.phase !== "complete") this.advanceTakeaway(writeId);
+      const resumed = this.database.prepare("SELECT phase FROM knowledge_write_requests WHERE id=?").pluck()
+        .get(writeId) as string;
+      const prior = JSON.parse(existing.payload_json) as { body: typeof body };
+      return { complete: resumed === "complete", body: prior.body };
+    }
+    if (existing) {
+      this.database.prepare(`UPDATE knowledge_write_requests SET target_path=?,staged_path=?,result_hash=?,
+        phase='reserved',error_code=NULL,updated_at=?,payload_json=? WHERE id=?`)
+        .run(relativePath, `${relativePath}.staged`, hash, now, JSON.stringify(writePayload), writeId);
+    } else {
+      this.database.prepare(`INSERT INTO knowledge_write_requests
+        (id,request_type,target_path,staged_path,result_hash,phase,created_at,updated_at,payload_json)
+        VALUES (?,'takeaway',?,?,?,'reserved',?,?,?)`)
+        .run(writeId, relativePath, `${relativePath}.staged`, hash, now, now, JSON.stringify(writePayload));
+    }
     const staged = this.ports.knowledgePath(`${relativePath}.staged`);
     mkdirSync(dirname(staged), { recursive: true });
     writeFileSync(staged, markdown, "utf8");
@@ -334,7 +376,15 @@ export class KnowledgeWriter {
           return;
         }
         if (existsSync(stagedPath)) unlinkSync(stagedPath);
-      } else renameSync(stagedPath, targetPath);
+      } else if (!existsSync(stagedPath)) {
+        this.database.prepare(`UPDATE knowledge_write_requests
+          SET phase='failed',error_code='staged-file-missing',updated_at=? WHERE id=?`)
+          .run(this.ports.now().toISOString(), writeId);
+        return;
+      } else {
+        mkdirSync(dirname(targetPath), { recursive: true });
+        renameSync(stagedPath, targetPath);
+      }
       this.database.prepare("UPDATE knowledge_write_requests SET phase='renamed',updated_at=? WHERE id=?")
         .run(this.ports.now().toISOString(), writeId);
       phase = "renamed";

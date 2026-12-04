@@ -22,6 +22,7 @@ import { normalizePaperLookup } from "../domain/paper-organization.js";
 import type { StorageLayout } from "./layout.js";
 import type { ImportStore } from "./import-store.js";
 import { PaperOrganizationStoreError } from "./paper-organization-store.js";
+import { reportBackgroundFailure, runGuarded } from "../background-failure.js";
 
 type CoordinatorOptions = {
   concurrency?: number;
@@ -139,6 +140,10 @@ export class PaperOrganizationCoordinator {
   }
 
   #pump(): void {
+    runGuarded("paper-organization.pump", () => this.#pumpOnce());
+  }
+
+  #pumpOnce(): void {
     if (this.#closed) return;
     this.#schedulePendingTriggers();
     while (this.#active.size < this.#concurrency) {
@@ -154,7 +159,8 @@ export class PaperOrganizationCoordinator {
           new Date(now.getTime() + 30_000).toISOString(), queued.id, queued.run_epoch).changes;
       if (!changed) continue;
       const controller = new AbortController();
-      const promise = this.#run(queued, controller).finally(() => {
+      const promise = this.#run(queued, controller)
+        .catch((error) => reportBackgroundFailure("paper-organization.run", error)).finally(() => {
         this.#active.delete(queued.id);
         this.#pump();
       });
@@ -264,12 +270,12 @@ export class PaperOrganizationCoordinator {
     const started = this.#now().getTime();
     const timer = setTimeout(() => controller.abort(new Error("paper-organization-hard-timeout")),
       this.#hardTimeoutMs);
-    const heartbeat = setInterval(() => {
+    const heartbeat = setInterval(() => runGuarded("paper-organization.heartbeat", () => {
       const now = this.#now();
       this.#database.prepare(`UPDATE job_runs SET heartbeat_at=?,lease_expires_at=?
         WHERE id=? AND state='running' AND run_epoch=?`).run(now.toISOString(),
           new Date(now.getTime() + 30_000).toISOString(), run.id, run.run_epoch);
-    }, 10_000);
+    }), 10_000);
     heartbeat.unref();
     try {
       const manifest = JSON.parse(this.#database.prepare(
@@ -283,9 +289,10 @@ export class PaperOrganizationCoordinator {
         context: manifest,
         directions,
         signal: controller.signal,
-        onActivity: (activity) => this.#activity(run.id, run.run_epoch, activity),
+        onActivity: (activity) => runGuarded("paper-organization.activity",
+          () => this.#activity(run.id, run.run_epoch, activity)),
       });
-      const result = normalizePaperOrganizationAgentResult(rawResult);
+      const result = normalizePaperOrganizationAgentResult(rawResult, manifest);
       validatePaperOrganizationAgentResult(result, manifest, directions);
       this.#commitSuccess(run, manifest, directions, result, this.#now().getTime() - started);
     } catch (error) {

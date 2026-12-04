@@ -3,6 +3,13 @@
 本目录区分当前权威契约、支持性证据和历史实施记录。代码与文档冲突时，按
 PRD、architecture、data model 和已接受 ADR 的顺序核对，并同步修正文档。
 
+## 使用与开发
+
+- [安装、升级、备份与恢复](../README.md)
+- [贡献代码与验证变更](development-workflow.md)
+- [单用户实例的局域网共享边界](adr/0017-explicit-lan-sharing.md)
+- [PDF 导入、后台下载与元数据修正](adr/0007-direct-pdf-source-identity-and-safe-acquisition.md)
+
 ## 当前权威文档
 
 - [产品需求](PRD.md)
@@ -20,7 +27,6 @@ PRD、architecture、data model 和已接受 ADR 的顺序核对，并同步修�
 - [Benchmarks](benchmarks/)
 - [Evaluations](evaluations/)
 - [当前 backlog](backlog.md)
-- [开发工作流](development-workflow.md)
 
 ## 历史记录
 

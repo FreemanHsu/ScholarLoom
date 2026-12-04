@@ -75,6 +75,62 @@ describe("Paper Summary Markdown", () => {
     expect(html).toContain('class="katex-display"');
   });
 
+  it("renders backslash delimiters before Markdown escapes and emphasis", () => {
+    const markdown = String.raw`行内 \(a_k+\sigma_k\epsilon\)，以及 $x^2$。
+
+欧拉更新：\[\boxed{a_{k+1}^{\rm Euler}=(1-\sigma_{k+1})\hat a_{{\rm data},k}+\sigma_{k+1}\hat\epsilon_k}\] 后文。
+
+- 列表公式 \(x_i+y_j\)
+- 展示公式 \[
+  \begin{aligned}a&=b\\c&=d\end{aligned}
+  \]
+
+> 引用 \[\frac{1}{2}\]
+
+[证据](https://example.test) [pdf-page:3]`;
+    const html = renderToStaticMarkup(<SummaryMarkdown markdown={markdown}
+      pageCount={13} onOpenEvidence={() => undefined} />);
+    expect(html.match(/class="katex"/g)).toHaveLength(6);
+    expect(html.match(/class="katex-display"/g)).toHaveLength(3);
+    expect(html).not.toContain("katex-error");
+    expect(html).not.toContain("<em>");
+    expect(html).toContain("后文。");
+    expect(html).toContain('data-page="3"');
+    expect(html).toContain("<blockquote>");
+  });
+
+  it("preserves literal delimiters in code, escaped text, links and dollar math", () => {
+    const markdown = String.raw`代码：\`\(x\)\`。
+
+\`\`\`tex
+\[x\]
+\`\`\`
+
+    \[y\]
+
+\\(literal\\) [链接](https://example.test/\(x\)) $\text{\(literal\)}$` .replaceAll("\\`", "`");
+    const html = renderToStaticMarkup(<SummaryMarkdown markdown={markdown}
+      pageCount={13} onOpenEvidence={() => undefined} />);
+    expect(html).toContain("<code>\\(x\\)</code>");
+    expect(html).toContain("\\[x\\]");
+    expect(html).toContain("\\[y\\]");
+    expect(html).toContain("\\(literal\\)");
+    expect(html).toContain('href="https://example.test/(x)"');
+    expect(html.match(/class="katex"/g)).toHaveLength(1);
+  });
+
+  it("keeps malformed and unclosed backslash math readable", () => {
+    const html = renderToStaticMarkup(<SummaryMarkdown
+      markdown={String.raw`坏公式 \(\frac{\) 后文。
+
+未闭合 \[x 后文。
+
+下一段 $y$。`} pageCount={13} onOpenEvidence={() => undefined} />);
+    expect(html).toContain("公式无法渲染");
+    expect(html).toContain("未闭合 [x 后文。");
+    expect(html.match(/class="katex"/g)).toHaveLength(1);
+  });
+
   it("renders GFM tables and read-only task lists", () => {
     const html = renderToStaticMarkup(
       <SummaryMarkdown markdown={"| Loss | Top-1 |\n|---|---:|\n| MSE | 79.2% |\n\n- [x] 核验主实验"}

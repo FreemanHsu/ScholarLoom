@@ -1,7 +1,7 @@
 # ScholarLoom Frontend Information Architecture
 
-- Status: Accepted baseline
-- Date: 2026-08-22
+- Status: Accepted baseline, updated by the 2026-11-22 workspace shell redesign
+- Date: 2026-08-22 (shell: 2026-11-22)
 - Scope: Browser information architecture including the accepted Knowledge Question extension
 - Product contract: [`PRD.md`](PRD.md)
 - Data contract: [`data-model.md`](data-model.md)
@@ -32,16 +32,55 @@ The v1 top-level destinations are:
 |---|---|---|
 | Research Home | `/` | Start a Knowledge Question, continue reading, background work, and pending-review entry points |
 | Knowledge Question | `/questions` | New and saved global Knowledge Conversations, adaptive curated retrieval, sources, and follow-up |
-| Paper Library | `/papers` | Search, filter, sort, and open all Papers |
-| Review Center | `/reviews` | Review Proposals across Papers and Proposal types |
+| Paper Library | `/papers` | Search, filter, sort, group, and open all Papers |
+| Review Center | `/reviews` | One inbox for organization suggestions, Direction candidates, Takeaway, Version, and other Proposals |
+| Research Direction | `/directions/:topicId` | One Direction's Papers, Topic knowledge, Scope, and management |
 
 Settings belongs in secondary navigation at `/settings`; detailed Diagnostics remains
 an operator/API concern. Knowledge/Wiki is not shown as an empty top-level destination
 before its product flow exists. Import is a global command available from any top-level
 destination; it is not a separate page.
 
+### 2.1 Workspace shell
+
+Every page renders inside one document-workspace shell:
+
+- a persistent left sidebar with the brand, a search entry (`⌘K`/`Ctrl+K`), the Import
+  command, the four primary destinations, the Research Direction list, the unclassified
+  entry, starred Papers, background-work status, and Settings;
+- a top bar with a breadcrumb for the current object and page-level actions;
+- one scrolling content area. Pages do not add their own global navigation.
+
+The flat Direction list shows the seven Directions with the most Primary Papers and
+expands to all of them; the current Direction always stays visible. When the owner
+enables the Domain hierarchy, the list groups Directions under their Domains. Counts are
+Primary-only. The starred section shows up to ten Papers and links to the starred
+Library view. The footer reports Papers that need recovery before reporting running
+background processing; it is a navigation aid, not durable Job state.
+
+`[` collapses and expands the sidebar on wide screens, and the choice persists in local
+storage. Below 760 px the sidebar becomes a drawer opened from the top bar and closed by
+navigation, the scrim, or its close button; the breadcrumb then shows only the current
+object.
+
+The command palette searches local Paper titles, Aliases, authors, and arXiv IDs plus
+Direction titles and Aliases. With an empty query it lists recent Papers and common
+commands. Its first option for a non-empty query asks the Knowledge Question Agent, which
+`⌘↵`/`Ctrl+↵` selects directly. Import is a modal dialog; a known source opens the
+existing Paper rather than creating another one.
+
 Top-level navigation may show counts for processing work and pending reviews. These
 counts are navigation aids, not substitutes for durable Job Run or Proposal state.
+
+### 2.2 Visual system
+
+The interface uses a neutral light palette with one green accent (`#2F6B4F`). Warning,
+info, Agent, and danger colors carry meaning only: pending confirmation, references and
+versions, Agent judgement, and failures. Type is DM Sans with the platform CJK sans-serif
+fallback; interface text is 14 px, page titles 22–24 px, and the reading column 16 px.
+Page titles are Chinese and there are no decorative English eyebrows. Tokens and page styles
+live in `src/web/theme.css`; `src/web/styles.css` keeps only the older component styles
+that are still referenced.
 
 ## 3. URL and browser-history model
 
@@ -53,13 +92,18 @@ URLs combine stable domain-object paths with recoverable view state:
 | Saved Knowledge Conversation | `/questions/:knowledgeConversationId` |
 | Paper Workspace | `/papers/:paperId` |
 | Paper Conversation | `/papers/:paperId/conversations/:conversationId` |
-| Proposal detail | `/reviews/:proposalId` |
+| Review inbox item | `/reviews?kind=organization&item=:id` (`kind` is `organization`, `knowledge`, `version`, or `other`) |
+| Paper tab and side panel | `/papers/:paperId?tab=knowledge` (`discussions`, `versions`), `?mode=discussion`, `?pdf=closed` |
+| Former organization workspace | `/papers/organize` redirects (replace) to `/reviews?kind=organization` |
 | Read-only Settings | `/settings` |
 | Paper Library Domain filter | `/papers?domain=:topicId` |
+| Paper Library grouped by Primary Direction | `/papers?layout=grouped` |
+| Research Direction | `/directions/:topicId` (`?tab=knowledge` or `?tab=scope`) |
 
-Reading is the default Paper mode. View-only state such as the selected Paper mode,
-whether PDF is open, selected page, and Evidence Anchor is represented with query
-parameters. A representative evidence URL is:
+Reading is the default Paper mode. View-only state such as the selected Paper tab,
+whether the PDF or Discussion side panel is open, selected page, and Evidence Anchor is
+represented with query parameters. The pre-shell `mode=knowledge` still opens the
+Knowledge tab. A representative evidence URL is:
 
 ```text
 /papers/:paperId?pdf=open&page=7&anchor=:evidenceAnchorId
@@ -137,29 +181,44 @@ or incomplete work must remain discoverable and actionable.
 
 The Paper Library provides:
 
-- default sort by recent activity;
+- default sort by recent activity, with year and name sorts;
 - catalog search by canonical title, Paper Alias, author, external identity, and
-  Research Direction title/Alias;
-- filters for processing state, needs-attention state, code association, and reading
-  state;
-- Paper cards showing Paper version, Summary state, code state, reading state, and
-  pending-review count;
-- a direction manager whose Topic knowledge editor shows identity, Scope, the five
-  curated sections, validated provenance, revision/index state, preview, and
-  explicit owner attestation in a responsive side sheet;
-- an owner-enabled, exactly two-level Domain → Direction rail after the taxonomy
-  has at least 15 stable Directions; Domains show Primary-only counts while the
-  default filter may also match Secondary assignments;
+  Research Direction title/Alias. The first keystroke of a search creates one history
+  entry and refinements replace it;
+- filters for Research Direction or Domain (optionally Primary only), starred,
+  unclassified, and needs-attention Papers;
+- a list layout and a layout grouped once per Paper by Primary Direction;
+- table rows showing preferred Alias and canonical title, authors, year, source, the
+  Primary Direction with the number of Secondary Directions, code state, processing or
+  reading availability, pending organization suggestions, and last activity;
+- a notice linking to pending Alias and Direction suggestions in the review inbox;
+- row multi-select; the selection bar previews and applies the safe pending Alias and
+  Direction suggestions of the selected Papers as one batch;
 - no silent promotion of classification metadata into curated knowledge.
 
-When hierarchy is disabled, the Library retains the flat Direction rail. When it
-is enabled, `domain=<topic-id>` selects every Paper assigned through a child
-Direction, while `relation=primary` narrows the relation and the main list still
-groups each Paper once by Primary Direction. `domain=ungrouped` is the reserved
-filter for Papers with any assignment to an ungrouped Direction. Domain and
-Direction query parameters are mutually exclusive; stale or wrong-role values
-produce an explicit invalid-filter recovery state. On narrow screens the complete
-tree and manager remain in the existing full-height navigation drawer.
+Direction navigation lives in the global sidebar rather than inside the Library. Domain
+and Direction query parameters remain mutually exclusive; `domain=ungrouped` is the
+reserved filter for Papers with any assignment to an ungrouped Direction; stale or
+wrong-role values produce an explicit invalid-filter recovery state, and a merged
+Direction redirects to its canonical target.
+
+### 5.0 Research Direction page
+
+`/directions/:topicId` is the canonical place for one Direction. Its header shows the
+title, Aliases, Domain when the hierarchy is enabled, knowledge-readiness, and the first
+paragraph of the Scope. Three tabs are restored from the URL:
+
+- Papers: Primary and Secondary Papers listed separately;
+- Topic knowledge: the confirmed curated sections, readiness, index, provenance, and
+  drift state, with the existing Topic knowledge editor;
+- Scope: the inclusion text and the `Excludes` boundary.
+
+`管理方向` opens a side sheet with the existing rename/Alias/Scope revision, Parent
+Domain, Topic knowledge, and forward-only merge forms. A merged Direction's old URL
+redirects to the canonical Direction; an unknown Direction shows a not-found state.
+Creating Directions and Domain maintenance open from the `+` next to the sidebar
+Direction list as a side sheet. Taxonomy bootstrap and the organization queue live in
+the review inbox (§9).
 
 ### 5.1 Personal reading state
 
@@ -179,18 +238,32 @@ does not silently reset `read`; it creates a separate update indication and Prop
 
 ## 6. Paper Workspace
 
-The Paper Workspace has three product modes:
+The Paper page is one document with an optional side panel. The header carries the
+source kicker (arXiv ID, Version, year, source link, version check), the canonical title,
+authors (long lists collapse after eight), and property rows for Aliases, Directions,
+pending organization suggestions, code, and reading availability. Alias and Direction
+rows open the organization editor in place. Four tabs are restored from `?tab=`:
+精读 (default), 知识, 讨论 (Conversation history), and 版本.
+
+The side panel shows either the PDF or the current Discussion. On wide screens the PDF
+opens by default; closing it records `pdf=closed`. Opening Discussion replaces the PDF,
+and an Evidence link from Discussion temporarily opens the PDF with a way back. The
+divider between document and panel is keyboard-resizable (38–62 %) and persists locally.
+Without a panel the Summary shows a section table of contents. Below 760 px the panel
+opens on demand as a full-width overlay. The top bar holds the star, 原文, and 讨论
+toggles. A Paper opened from the review inbox keeps `return=/reviews?...` so the
+breadcrumb leads back to the same item.
 
 ### 6.1 Reading
 
-Reading is the default mode. The continuous Paper Summary is the primary document.
-The PDF is optional and opens as a resizable second pane on wide screens. Summary
-Evidence Anchors open and locate the exact PDF page or available source position.
+The continuous Paper Summary is the primary document. Summary Evidence Anchors and the
+claim list open and locate the exact PDF page or available source position.
 
 ### 6.2 Discussion
 
-Discussion is separate from the bottom of the Summary. It owns the Conversation
-list, current Conversation, Messages, citations, and Paper-scoped Proposal review.
+Discussion is the side panel, separate from the bottom of the Summary. The panel owns
+the current Conversation, Messages, citations, and Paper-scoped Proposal review; the
+讨论 tab lists active and archived Conversations.
 Assistant Messages render safe Markdown with the same inert-link, no-raw-HTML policy
 as Summary content. Pending Takeaway Proposals are grouped under their source Message
 in a compact, collapsed review disclosure; Knowledge and Review Center retain the
@@ -274,6 +347,16 @@ Proposal was accepted.
 
 ## 9. Review Center and inline review
 
+`/reviews` is one two-pane inbox. The list merges Direction taxonomy candidates, Papers
+with pending or attention-needing organization suggestions, and pending Takeaway,
+Version, and other Proposals, filtered by kind chips. The selected item is in the URL
+(`item=`), `J`/`K` move through the list, and the detail pane holds the full review
+actions plus a link to the Paper. Organization items can be multi-selected for a batch
+preview and apply. Taxonomy bootstrap/backfill and Alias auto-confirmation open from the
+top bar as side sheets. The sidebar badge counts pending Proposals plus Papers with
+pending organization suggestions. `/papers/organize` no longer exists as a page and
+redirects to the organization filter.
+
 Takeaway review uses two entry points backed by the same Proposal:
 
 - a non-blocking card appears next to the relevant Paper Conversation answer;
@@ -354,7 +437,8 @@ Knowledge Question work is defined by Slices 014–016.
 - multiple active/archived Conversations with frozen context;
 - persistent Message/attempt states, explicit retry, and local per-Conversation draft;
 - pending Proposal and confirmed Takeaway Paper Knowledge views;
-- single-column narrow-screen mode switching and full-screen source view.
+- single-column narrow-screen mode switching and full-screen source view (since Slice 019
+  the Discussion is a side panel and the modes are tabs; see §6).
 - Agentic Evidence activity timeline, queue/cancel/retry/failure states, reported or
   unavailable usage, and verified PDF/Summary/Code/Library citation types;
 - citation inspector state at `?evidence=:receiptId`, restored by refresh/back/forward;
@@ -403,8 +487,8 @@ and verified Visual Evidence use distinct labels and styling.
 
 ## 14. Knowledge Question extension
 
-The top navigation order is `研究首页 / 知识问答 / 论文库 / 审核中心`; Settings remains
-secondary. `/questions` uses a two-column laptop layout:
+The primary navigation order is `首页 / 知识问答 / 论文库 / 审核`; Settings remains
+secondary in the sidebar footer. `/questions` uses a two-column laptop layout:
 
 - left: new Conversation, recent active list, and archived-list entry;
 - right: Conversation title/actions, Message timeline, structured answer, retrieval

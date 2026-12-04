@@ -320,6 +320,51 @@ describe("Takeaway Quality V2 distillation", () => {
     recovered.close();
   });
 
+  it("isolates a lost staged Takeaway file at startup and lets the owner accept the Proposal again", async () => {
+    const runner: TakeawaySelectionRunner = { async select(input) {
+      return { selection: { decision: "candidate", candidate: {
+        kind: "mechanism",
+        claim: "Fixture Paper 固定 source identity，并在 staged Markdown 丢失后仍允许用户重新确认同一条 verified 结论。",
+        epistemicStatus: "evidence-backed",
+        evidenceRationale: "冻结 Receipt 支持 source identity 的机制；本 fixture 只验证写入恢复。",
+        caveat: "staged 文件丢失时不应阻止应用启动，也不应与自身目标文件冲突。",
+        receiptIds: [input.material.receipts[0]!.id],
+        selectionRationale: "这是一条完整、可独立审核的恢复结论。",
+        duplicateHints: [],
+      } }, usage: { status: "unavailable" } };
+    } };
+    const { app, layout, conversationId } = await fixtureApp(runner);
+    await app.inject({ method: "POST", url: `/api/conversations/${conversationId}/messages`,
+      payload: { content: "验证 staged 丢失", idempotencyKey: "write-lost-staged" } });
+    const restored = await waitFor(app, conversationId, (body) =>
+      body.messages.find((message: any) => message.role === "assistant")
+        ?.distillations?.some((run: any) => run.outcome === "candidate"));
+    const proposalId = restored.messages.find((message: any) => message.role === "assistant").distillations[0].proposalId;
+    await app.close();
+    const faulted = ImportStore.open(layout, "staged");
+    expect(() => faulted.decideProposal(proposalId, "decision-lost-staged", "accept")).toThrow("fault-injected:staged");
+    faulted.close();
+    const before = new Database(layout.databasePath);
+    const staged = before.prepare("SELECT staged_path FROM knowledge_write_requests WHERE request_type='takeaway'")
+      .pluck().get() as string;
+    before.close();
+    await import("node:fs/promises").then(({ unlink }) => unlink(join(layout.vaultRoot, staged)));
+
+    const recovered = ImportStore.open(layout);
+    const database = new Database(layout.databasePath);
+    expect(database.prepare("SELECT phase,error_code FROM knowledge_write_requests WHERE request_type='takeaway'")
+      .get()).toEqual({ phase: "failed", error_code: "staged-file-missing" });
+    const accepted = recovered.decideProposal(proposalId, "decision-after-loss", "accept") as { status: number };
+    expect(accepted.status).toBe(201);
+    expect(database.prepare("SELECT phase FROM knowledge_write_requests WHERE request_type='takeaway'")
+      .pluck().get()).toBe("complete");
+    expect(database.prepare("SELECT count(*) FROM proposals WHERE proposal_type='reconciliation'").pluck().get()).toBe(0);
+    const markdownPath = database.prepare("SELECT markdown_path FROM takeaway_revisions").pluck().get() as string;
+    expect(await readFile(join(layout.vaultRoot, markdownPath), "utf8")).toContain("staged Markdown 丢失");
+    database.close();
+    recovered.close();
+  });
+
   it("marks a process-interrupted distillation and retries it from the same frozen manifest", async () => {
     const runner: TakeawaySelectionRunner = { async select(input) {
       return { selection: { decision: "candidate", candidate: {

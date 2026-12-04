@@ -44,6 +44,13 @@ export type DownloadedPdf = {
   mediaType: string;
 };
 
+export type PdfDownloadProgress = { receivedBytes: number; totalBytes: number | null };
+
+type PdfDownloadOptions = {
+  signal?: AbortSignal;
+  onProgress?: (progress: PdfDownloadProgress) => void;
+};
+
 export const SAFE_PDF_DOWNLOADER_DEFAULTS = {
   maxRedirects: 5,
   maxBytes: 100 * 1024 * 1024,
@@ -83,14 +90,16 @@ export class SafePdfDownloader {
     this.#directAttemptTimeoutMs = options.directAttemptTimeoutMs;
   }
 
-  async download(input: string): Promise<DownloadedPdf> {
+  async download(input: string, options: PdfDownloadOptions = {}): Promise<DownloadedPdf> {
     const controller = new AbortController();
+    const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
     const timeout = setTimeout(() => controller.abort(), this.#totalTimeoutMs);
     try {
+      signal.throwIfAborted();
       let url = parseSafeUrl(input);
       for (let redirect = 0; redirect <= this.#maxRedirects; redirect += 1) {
         let addresses: string[];
-        try { addresses = await raceAbort(this.#resolve(url.hostname), controller.signal); }
+        try { addresses = await raceAbort(this.#resolve(url.hostname), signal); }
         catch {
           if (controller.signal.aborted) {
             throw new PaperSourceError("paper-source-timeout", undefined, { retryable: true });
@@ -98,7 +107,7 @@ export class SafePdfDownloader {
           throw new PaperSourceError("paper-source-dns-failed", undefined, { retryable: true });
         }
         if (!addresses.length || addresses.some((address) => !isPublicAddress(address))) throw new PaperSourceError("unsafe-source-url");
-        const outcome = await this.#requestHop(url, addresses, controller);
+        const outcome = await this.#requestHop(url, addresses, signal, controller, options.onProgress);
         if (outcome.kind === "redirect") {
           if (redirect === this.#maxRedirects) throw new PaperSourceError("paper-source-redirect-invalid");
           try { url = parseSafeUrl(new URL(outcome.location, url).toString()); }
@@ -108,12 +117,16 @@ export class SafePdfDownloader {
         return { ...outcome.downloaded, canonicalUrl: url.toString() };
       }
       throw new PaperSourceError("paper-source-redirect-invalid");
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      throw error;
     } finally {
       clearTimeout(timeout);
     }
   }
 
-  async #requestHop(url: URL, addresses: string[], controller: AbortController): Promise<{
+  async #requestHop(url: URL, addresses: string[], signal: AbortSignal, controller: AbortController,
+    onProgress: PdfDownloadOptions["onProgress"]): Promise<{
     kind: "redirect";
     location: string;
   } | {
@@ -123,7 +136,7 @@ export class SafePdfDownloader {
     const transports = [this.#transport, ...(this.#proxyTransport ? [this.#proxyTransport] : [])];
     let lastTransportError: unknown;
     for (const [transportIndex, transport] of transports.entries()) {
-      const attempt = linkedAttemptSignal(controller.signal,
+      const attempt = linkedAttemptSignal(signal,
         transportIndex === 0 && this.#proxyTransport ? this.#directAttemptTimeoutMs : undefined);
       try {
         for (const address of addresses) {
@@ -144,12 +157,15 @@ export class SafePdfDownloader {
             }
             const declaredLength = Number(response.headers["content-length"] ?? "0");
             if (Number.isFinite(declaredLength) && declaredLength > this.#maxBytes) throw new PaperSourceError("paper-source-too-large");
+            const totalBytes = Number.isSafeInteger(declaredLength) && declaredLength > 0 ? declaredLength : null;
             const chunks: Uint8Array[] = [];
             let size = 0;
+            onProgress?.({ receivedBytes: 0, totalBytes });
             for await (const chunk of response.body) {
               size += chunk.byteLength;
               if (size > this.#maxBytes) { controller.abort(); throw new PaperSourceError("paper-source-too-large"); }
               chunks.push(chunk);
+              if (chunk.byteLength) onProgress?.({ receivedBytes: size, totalBytes });
             }
             const bytes = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)));
             const mediaType = (response.headers["content-type"] ?? "").split(";", 1)[0]!.trim().toLowerCase();
@@ -163,7 +179,7 @@ export class SafePdfDownloader {
               break;
             }
             if (error instanceof PaperSourceError) throw error;
-            if (controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+            if (signal.aborted || (error instanceof Error && error.name === "AbortError")) {
               throw new PaperSourceError("paper-source-timeout", undefined, { retryable: true });
             }
             if (!isRetryableConnectivityError(error)) {

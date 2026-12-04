@@ -6,11 +6,14 @@ import { join } from "node:path";
 
 import { PDFDocument, StandardFonts } from "pdf-lib";
 import Database from "better-sqlite3";
+import type { FastifyInstance } from "fastify";
 import { describe, expect, it } from "vitest";
 
 import { createApp } from "../src/app.js";
-import { PaperSourceError } from "../src/adapters/safe-pdf-downloader.js";
-import { DirectPdfPreparationError } from "../src/adapters/direct-pdf.js";
+import { PaperSourceError, SafePdfDownloader } from "../src/adapters/safe-pdf-downloader.js";
+import { DirectPdfPreparationError, DirectPdfSource } from "../src/adapters/direct-pdf.js";
+import { createSnapshot, restoreSnapshot, verifySnapshot } from "../src/storage/data-operations.js";
+import { ImportStore } from "../src/storage/import-store.js";
 import { initializeDataRoot } from "../src/storage/layout.js";
 
 async function directPdf(text = "Locate Anything reports grounded localization."): Promise<Uint8Array> {
@@ -20,7 +23,70 @@ async function directPdf(text = "Locate Anything reports grounded localization."
   return pdf.save();
 }
 
+function completionGate() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => { release = resolve; });
+  return { promise, release };
+}
+
+async function importStatus(app: FastifyInstance, id: string) {
+  return (await app.inject({ method: "GET", url: `/api/imports/${encodeURIComponent(id)}` })).json();
+}
+
+async function completedImport(app: FastifyInstance, id: string) {
+  let status = await importStatus(app, id);
+  for (let attempt = 0; attempt < 100 && ["queued", "running"].includes(status.jobs.at(-1)?.state); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    status = await importStatus(app, id);
+  }
+  expect(status.jobs.at(-1)?.state).toMatch(/^(succeeded|failed|interrupted)$/);
+  return status;
+}
+
 describe("direct PDF import", () => {
+  it("accepts a direct PDF before the body finishes and records actual download progress", async () => {
+    const firstChunk = new TextEncoder().encode("%PDF-");
+    const rest = new TextEncoder().encode("fixture");
+    const bodyCanFinish = completionGate();
+    const firstChunkRead = completionGate();
+    const source = new DirectPdfSource(new SafePdfDownloader({
+      resolve: async () => ["203.0.113.10"],
+      transport: { async request() {
+        return { status: 200, headers: { "content-type": "application/pdf", "content-length": "12" },
+          body: (async function* () { yield firstChunk; firstChunkRead.release(); await bodyCanFinish.promise; yield rest; })() };
+      } },
+    }), { async extract() { return { title: "Slow PDF", authors: ["Ada Researcher"], year: 2025 }; } });
+    const app = await createApp({
+      storageLayout: initializeDataRoot(join(await mkdtemp(join(tmpdir(), "scholarloom-direct-background-")), "data")),
+      paperSource: { async resolve() { throw new Error("unexpected arXiv lookup"); } },
+      directPdfSource: source,
+    });
+    try {
+      const submitted = app.inject({ method: "POST", url: "/api/imports", payload: { reference: "https://papers.example.test/slow.pdf" } });
+      const accepted = await Promise.race([
+        submitted.then((response) => ({ statusCode: response.statusCode, ...response.json() })),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1_000)),
+      ]);
+      expect(accepted).toMatchObject({ statusCode: 202, importRequest: { status: "pending" }, job: { state: "running" } });
+      await firstChunkRead.promise;
+      const id = accepted.importRequest.id;
+      expect(await importStatus(app, id)).toMatchObject({
+        importRequest: { paperId: null },
+        jobs: [{ state: "running", activity: { stage: "pdf-download", receivedBytes: 5, totalBytes: 12 } }],
+      });
+      const events = await app.inject({ method: "GET", url: `/api/events?once=1&scope=${encodeURIComponent(id)}` });
+      expect(events.body).toContain('"receivedBytes":5');
+      bodyCanFinish.release();
+      expect(await completedImport(app, id)).toMatchObject({
+        importRequest: { paperId: expect.any(String), resolutionStatus: "resolved" },
+        jobs: [{ state: "succeeded" }],
+      });
+    } finally {
+      bodyCanFinish.release();
+      await app.close();
+    }
+  });
+
   it("redownloads on retry when acquisition failed before any PDF was frozen", async () => {
     const bytes = await directPdf();
     const contentHash = createHash("sha256").update(bytes).digest("hex");
@@ -36,14 +102,61 @@ describe("direct PDF import", () => {
       }; } },
     });
     const failed = await app.inject({ method: "POST", url: "/api/imports", payload: { reference: source } });
-    const status = (await app.inject({ method: "GET", url: `/api/imports/${failed.json().importRequest.id}` })).json();
+    const status = await completedImport(app, failed.json().importRequest.id);
+    expect(status.jobs[0]).toMatchObject({ state: "failed", error: { code: "paper-source-dns-failed" } });
     const retried = await app.inject({ method: "POST", url: `/api/jobs/${status.jobs[0].id}/retry`,
       headers: { "idempotency-key": "retry-download" } });
     expect(retried.statusCode, retried.body).toBe(202);
     expect(retried.json().job.attempt).toBe(2);
+    expect((await completedImport(app, retried.json().importRequest.id)).jobs.at(-1)?.state).toBe("succeeded");
     expect(attempts).toBe(2);
     expect((await app.inject({ method: "GET", url: "/api/papers" })).json().papers).toHaveLength(1);
     await app.close();
+  });
+
+  it("recovers a running download from a verified snapshot and retries it once", async () => {
+    const parent = await mkdtemp(join(tmpdir(), "scholarloom-direct-restored-"));
+    const layout = initializeDataRoot(join(parent, "data"));
+    const source = "https://papers.example.test/interrupted.pdf";
+    const store = ImportStore.open(layout);
+    const accepted = store.beginDirectSourceImport(source, source);
+    store.updateImportActivity(accepted.job.id, { stage: "pdf-download", receivedBytes: 400, totalBytes: 2000 });
+    store.close();
+
+    const snapshot = join(parent, "snapshot");
+    await createSnapshot(layout, snapshot);
+    expect(verifySnapshot(snapshot)).toMatchObject({ healthy: true });
+    const bytes = await directPdf();
+    const contentHash = createHash("sha256").update(bytes).digest("hex");
+    let downloads = 0;
+    const app = await createApp({
+      storageLayout: restoreSnapshot(snapshot, join(parent, "restored")),
+      paperSource: { async resolve() { throw new Error("unexpected arXiv lookup"); } },
+      directPdfSource: { async prepare(reference) {
+        downloads += 1;
+        return { reference, sourceIdentity: source, sourceType: "direct-pdf", sourceVersion: `sha256:${contentHash}`,
+          canonicalUrl: source, bytes, contentHash, byteSize: bytes.byteLength, mediaType: "application/pdf",
+          metadata: { title: "Restored Download", authors: ["Ada Researcher"], year: 2025 } };
+      } },
+    });
+    try {
+      const id = accepted.importRequest.id;
+      expect(await importStatus(app, id)).toMatchObject({
+        importRequest: { resolutionStatus: "failed", error: { code: "process-interrupted" } },
+        jobs: [{ state: "interrupted", activity: { receivedBytes: 400 } }],
+      });
+      const retryRequest = { method: "POST" as const, url: `/api/jobs/${accepted.job.id}/retry`,
+        headers: { "idempotency-key": "retry-restored-download" } };
+      const retry = await app.inject(retryRequest);
+      expect(retry.statusCode).toBe(202);
+      expect(await completedImport(app, id)).toMatchObject({
+        importRequest: { resolutionStatus: "resolved", paperId: expect.any(String) },
+        jobs: [{ state: "interrupted" }, { state: "succeeded", attempt: 2 }],
+      });
+      const replayed = await app.inject(retryRequest);
+      expect(replayed.json().job.id).toBe(retry.json().job.id);
+      expect(downloads).toBe(1);
+    } finally { await app.close(); }
   });
 
   it("keeps the arXiv retry availability check when no PDF fetch adapter exists", async () => {
@@ -93,12 +206,9 @@ describe("direct PDF import", () => {
 
     const imported = await app.inject({ method: "POST", url: "/api/imports", payload: { reference: source } });
     expect(imported.statusCode, imported.body).toBe(202);
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      const status = await app.inject({ method: "GET", url: `/api/imports/${imported.json().importRequest.id}` });
-      if (status.json().jobs.at(-1)?.state === "succeeded") break;
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    const workspace = await app.inject({ method: "GET", url: `/api/papers/${encodeURIComponent(imported.json().paper.id)}` });
+    const status = await completedImport(app, imported.json().importRequest.id);
+    expect(status.jobs.at(-1)?.state).toBe("succeeded");
+    const workspace = await app.inject({ method: "GET", url: `/api/papers/${encodeURIComponent(status.importRequest.paperId)}` });
     expect(workspace.json()).toMatchObject({ paper: { sourceType: "direct-pdf", sourceUrl: source }, pdf: { pageCount: 1 },
       summary: { status: "active" } });
     expect(JSON.stringify(workspace.json())).not.toContain("arxivId");
@@ -122,12 +232,15 @@ describe("direct PDF import", () => {
     const firstUrl = "https://papers.example.test/paper.pdf";
     const mirrorUrl = "https://mirror.example.test/paper.pdf";
     const first = await app.inject({ method: "POST", url: "/api/imports", payload: { reference: firstUrl } });
+    const firstStatus = await completedImport(app, first.json().importRequest.id);
     const mirror = await app.inject({ method: "POST", url: "/api/imports", payload: { reference: mirrorUrl } });
-    expect(mirror.json().paper.id).toBe(first.json().paper.id);
+    const mirrorStatus = await completedImport(app, mirror.json().importRequest.id);
+    expect(mirrorStatus.importRequest.paperId).toBe(firstStatus.importRequest.paperId);
     expect((await app.inject({ method: "GET", url: "/api/papers" })).json().papers).toHaveLength(1);
     selected = secondBytes;
     const changed = await app.inject({ method: "POST", url: "/api/imports", payload: { reference: firstUrl } });
-    expect(changed.json()).toMatchObject({ paper: { id: first.json().paper.id }, versionProposal: true });
+    expect(await completedImport(app, changed.json().importRequest.id)).toMatchObject({
+      importRequest: { paperId: firstStatus.importRequest.paperId }, versionProposal: true });
     const proposals = (await app.inject({ method: "GET", url: "/api/proposals" })).json().proposals;
     expect(proposals).toEqual(expect.arrayContaining([expect.objectContaining({ proposalType: "paper-version-update", reviewStatus: "pending",
       payload: expect.objectContaining({ sourceType: "direct-pdf", candidateVersionId: expect.any(String) }) })]));
@@ -166,10 +279,11 @@ describe("direct PDF import", () => {
     const paperSource = { async resolve(arxivId: string) { return { arxivId, latestVersion: 1, title: "unused", authors: ["unused"], year: 2025 }; } };
     const firstApp = await createApp({ storageLayout: layout, paperSource, directPdfSource });
     const first = await firstApp.inject({ method: "POST", url: "/api/imports", payload: { reference: source } });
+    const firstStatus = await completedImport(firstApp, first.json().importRequest.id);
     await firstApp.close();
     const reopened = await createApp({ storageLayout: layout, paperSource, directPdfSource });
     const again = await reopened.inject({ method: "POST", url: "/api/imports", payload: { reference: source } });
-    expect(again.json().paper.id).toBe(first.json().paper.id);
+    expect((await completedImport(reopened, again.json().importRequest.id)).importRequest.paperId).toBe(firstStatus.importRequest.paperId);
     expect((await reopened.inject({ method: "GET", url: "/api/papers" })).json().papers).toHaveLength(1);
     await reopened.close();
   });
@@ -189,12 +303,14 @@ describe("direct PDF import", () => {
     });
     const originalUrl = "https://papers.example.test/original.pdf";
     const original = await app.inject({ method: "POST", url: "/api/imports", payload: { reference: originalUrl } });
+    const originalStatus = await completedImport(app, original.json().importRequest.id);
     selected = sharedBytes;
     const other = await app.inject({ method: "POST", url: "/api/imports", payload: { reference: "https://papers.example.test/other.pdf" } });
-    expect(other.json().paper.id).not.toBe(original.json().paper.id);
+    expect((await completedImport(app, other.json().importRequest.id)).importRequest.paperId).not.toBe(originalStatus.importRequest.paperId);
 
     const changed = await app.inject({ method: "POST", url: "/api/imports", payload: { reference: originalUrl } });
-    expect(changed.json()).toMatchObject({ paper: { id: original.json().paper.id }, versionProposal: true });
+    expect(await completedImport(app, changed.json().importRequest.id)).toMatchObject({
+      importRequest: { paperId: originalStatus.importRequest.paperId }, versionProposal: true });
     await app.close();
   });
 
@@ -214,15 +330,13 @@ describe("direct PDF import", () => {
         claims: [{ voice: "paper-evidence" as const, claim: evidence, sourceHandle: "pdf-page:1" }], readStatus: "read" as const }; } },
     });
     const first = await app.inject({ method: "POST", url: "/api/imports", payload: { reference: source } });
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      const status = (await app.inject({ method: "GET", url: `/api/imports/${first.json().importRequest.id}` })).json();
-      if (status.jobs.at(-1)?.state === "succeeded") break;
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
+    const firstStatus = await completedImport(app, first.json().importRequest.id);
+    expect(firstStatus.jobs.at(-1)?.state).toBe("succeeded");
 
     evidence = "Version two evidence.";
     selected = await directPdf(evidence);
     const changed = await app.inject({ method: "POST", url: "/api/imports", payload: { reference: source } });
+    expect(await completedImport(app, changed.json().importRequest.id)).toMatchObject({ versionProposal: true });
     const proposal = (await app.inject({ method: "GET", url: "/api/proposals" })).json().proposals
       .find((item: { proposalType: string }) => item.proposalType === "paper-version-update");
     const opened = await app.inject({ method: "POST", url: `/api/proposals/${encodeURIComponent(proposal.id)}/open-source` });
@@ -230,12 +344,8 @@ describe("direct PDF import", () => {
     const accepted = await app.inject({ method: "POST", url: `/api/proposals/${encodeURIComponent(proposal.id)}/decisions`,
       headers: { "idempotency-key": "accept-direct-version" }, payload: { action: "accept" } });
     expect(accepted.statusCode, accepted.body).toBe(202);
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      const status = (await app.inject({ method: "GET", url: `/api/imports/${changed.json().importRequest.id}` })).json();
-      if (status.jobs.at(-1)?.state === "succeeded") break;
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    const workspace = (await app.inject({ method: "GET", url: `/api/papers/${encodeURIComponent(first.json().paper.id)}` })).json();
+    expect((await completedImport(app, changed.json().importRequest.id)).jobs.at(-1)?.state).toBe("succeeded");
+    const workspace = (await app.inject({ method: "GET", url: `/api/papers/${encodeURIComponent(firstStatus.importRequest.paperId)}` })).json();
     expect(workspace.paper.versionId).toBe(proposal.payload.candidateVersionId);
     expect(JSON.stringify(workspace.summary)).toContain("Version two evidence.");
     await app.close();
@@ -259,18 +369,17 @@ describe("direct PDF import", () => {
       } },
     });
     const failed = await app.inject({ method: "POST", url: "/api/imports", payload: { reference: "https://papers.example.test/incomplete.pdf" } });
-    expect(failed.statusCode).toBe(422);
-    expect(failed.json()).toMatchObject({ code: "paper-metadata-incomplete", detail: expect.stringContaining("authors, year"),
-      importRequest: { status: "failed" } });
-    const status = await app.inject({ method: "GET", url: `/api/imports/${failed.json().importRequest.id}` });
-    expect(status.json()).toMatchObject({ importRequest: { resolutionStatus: "failed",
+    expect(failed.statusCode).toBe(202);
+    const status = await completedImport(app, failed.json().importRequest.id);
+    expect(status).toMatchObject({ importRequest: { resolutionStatus: "failed",
       error: { code: "paper-metadata-incomplete", detail: expect.stringContaining("authors, year") } },
       jobs: [expect.objectContaining({ state: "failed", error: expect.objectContaining({ code: "paper-metadata-incomplete", retryable: true }) })] });
     expect((await app.inject({ method: "GET", url: "/api/papers" })).json()).toEqual({ papers: [] });
     expect(existsSync(join(layout.originalsRoot, "papers", contentHash.slice(0, 2), `${contentHash}.pdf`))).toBe(true);
-    const retry = await app.inject({ method: "POST", url: `/api/jobs/${status.json().jobs[0].id}/retry`,
+    const retry = await app.inject({ method: "POST", url: `/api/jobs/${status.jobs[0].id}/retry`,
       headers: { "idempotency-key": "retry-frozen-metadata" } });
     expect(retry.statusCode, retry.body).toBe(202);
+    expect((await completedImport(app, retry.json().importRequest.id)).jobs.at(-1)?.state).toBe("succeeded");
     expect(downloads).toBe(1);
     expect(frozenReuses).toBe(1);
     expect((await app.inject({ method: "GET", url: "/api/papers" })).json().papers).toHaveLength(1);

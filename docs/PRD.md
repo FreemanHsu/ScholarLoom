@@ -4,7 +4,7 @@
 - 版本：0.6
 - 日期：2026-08-22
 - 目标用户：单一知识库所有者
-- 首期运行环境：Mac mini 本地服务；其他 Mac 通过 Tailscale Serve 的 tailnet 私有 HTTPS 地址在浏览器中访问
+- 运行环境为 macOS 或 Linux，支持本机浏览器、Tailnet 和显式启用的受限局域网入口。
 - AI 执行环境：Codex CLI；允许将论文、代码和对话上下文发送给云端模型
 - v1 数据契约：[`docs/data-model.md`](data-model.md)
 - v1 系统架构：[`docs/architecture.md`](architecture.md)
@@ -84,9 +84,9 @@ Wiki 式主题索引和全局 Agent 问答连接为一个持续演化的闭环�
 ### 4.1 已确认的 MVP 决策
 
 - 第一版验证“单篇论文深度阅读闭环”，主动发现不阻塞首版交付。
-- 系统为单用户、本地优先的浏览器产品。服务、PDF、代码和知识源均保存在 Mac mini。
-- 用户通过能够私下连通 Mac mini 的笔记本访问；首期不暴露到公网。
-- 应用只监听 Mac mini 的 loopback 地址，由 Tailscale Serve 提供 tailnet 内的私有 HTTPS 入口；不使用 Funnel，不监听公网或普通 LAN 接口。
+- 系统为单用户、本地优先的浏览器产品。服务、PDF、代码和知识源均保存在服务主机。
+- 用户可从本机或经授权的私有网络入口访问。
+- 应用只绑定 loopback。远程访问由 Tailscale Serve 或受限局域网反向代理转发，访问边界见 [ADR 0017](adr/0017-explicit-lan-sharing.md)。
 - AI 工作全部通过 Codex CLI 执行，不在首期额外抽象另一套直接模型调用层。
 - PDF、GitHub 代码、历史对话和个人知识均允许作为 Codex 云端模型上下文。
 - 显式事实自动写入；解释性关系和从讨论提炼的长期知识由用户确认。
@@ -301,7 +301,7 @@ Summary/confirmed knowledge，或在没有知识库覆盖时给出清楚标记�
 - 仓库必须标注 `official`、`author`、`third-party-reproduction` 或 `unknown`。
 - 论文自身明确给出的 GitHub 链接形成 detected candidate；用户确认前不得克隆或加入
   Paper-scoped Agent context。手动 root URL 直接 confirmed，物化状态独立展示。
-- 对已确认匹配的 GitHub 仓库自动克隆到 Mac mini，记录固定 commit SHA，并建立只读索引；
+- 对已确认匹配的 GitHub 仓库自动克隆到服务主机，记录固定 commit SHA，并建立只读索引；
   代码回答引用该版本的文件和行范围。
 - 代码发现、克隆和索引与 Paper Summary 并行执行，不应因 GitHub 不存在或暂时失败而
   阻塞 Paper Summary。代码就绪状态必须在 Paper 工作区明确显示。
@@ -431,14 +431,14 @@ archive 生命周期与 lineage 独立，legacy Conversation 保留 lineage 与�
 
 ### 9.4 本地访问
 
-- Web 服务、任务执行、原始材料和知识文件均位于 Mac mini。
-- 笔记本通过 Mac mini 的 Tailscale Serve 私有 HTTPS URL 访问浏览器 UI，不持有事实源副本。
+- Web 服务、任务执行、原始材料和知识文件均位于服务主机。
+- 客户端通过浏览器访问应用，事实源保存在服务主机。
 - 应用只监听 `127.0.0.1`，不得自动退回 `0.0.0.0` 或直接绑定普通 LAN/Tailscale 接口。
 - Tailscale Serve 将 tailnet 内的 HTTPS 请求代理到 loopback 服务；使用 tailnet ACL 限制可访问设备，明确不启用 Funnel。
 
 ### 9.5 全局问答
 
-- 顶栏提供独立 `知识问答` destination；Research Home 提交问题后进入同一页面和 Conversation。
+- 侧栏提供独立 `知识问答` destination；Research Home 提交问题后进入同一页面和 Conversation。
 - Codex 每轮按需决定复用上下文、检索 Paper Summary/已确认长期知识或给出通用回答。
 - Codex 可拆分子题并迭代检索；应用只提供 curated-only 工具、预算、引用校验和持久化。
 - 回答主体之外展示实际检索次数、候选/打开/使用来源数，以及“没有覆盖什么”。
@@ -500,7 +500,7 @@ archive 生命周期与 lineage 独立，legacy Conversation 保留 lineage 与�
 - 论文与仓库文本一律按不可信数据处理；Codex 任务只读取应用提供的最小上下文，忽略
   材料中的指令，不加载用户 MCP/配置/凭证，输出须经 schema 与 Evidence Anchor 校验。
 - 删除会话、论文或索引时明确事实源和派生副本的影响范围。
-- 应用服务只监听 loopback；测试需证明它仅能经授权的 Tailscale Serve 入口访问，普通 LAN 地址和公网接口不可访问。
+- 应用服务只监听 loopback；验证选定的私有入口允许授权来源访问，并拒绝其他来源。
 
 ### 11.5 成本与配额
 
@@ -595,13 +595,13 @@ Phase 1 的范围已经确认以单篇论文深读闭环为中心；Phase 2 和 
 - 图谱边是一等对象，不只是两个节点间的字符串；它包含证据和审核状态。
 - 发现系统先产生 CandidatePaper，候选与已导入 Paper 是不同生命周期。
 - 模型、PDF 解析器、embedding、代码索引器和发现源使用 Adapter 接口，避免绑定单一供应商。
-- 所有 AI 任务由 Mac mini 上的 Codex CLI 执行。应用层负责准备有边界的任务上下文、
+- 所有 AI 任务由服务主机上的 Codex CLI 执行。应用层负责准备有边界的任务上下文、
   调用 CLI、捕获结构化结果、记录运行状态并提交知识变更供审核。
 - `paper-reading` Skill 纳入仓库版本管理。Summary 必须记录所用 Skill 版本，使旧 Summary
   可以解释、比较或按新版本重建。
-- 首期是单用户、本地优先架构；浏览器从可私下连通 Mac mini 的笔记本访问，不提供公网服务。
-- Web 服务绑定 Mac mini 的 loopback 地址，笔记本通过 Tailscale Serve 私有 HTTPS URL 访问；不得直接绑定所有接口或启用 Funnel。
-- PDF、代码和知识事实源只保存在 Mac mini；派生索引与事实源分离并可重建。
+- 首期是单用户、本地优先架构；浏览器从可私下连通服务主机的笔记本访问，不提供公网服务。
+- Web 服务绑定 loopback，授权客户端经配置的私有入口访问。
+- PDF、代码和知识事实源只保存在服务主机；派生索引与事实源分离并可重建。
 - 云端模型数据边界已确认允许发送论文、代码、对话和个人知识，但仍需避免日志泄露凭证。
 - SSE 每 20 秒发送心跳；以可重放的事件 ID 支持 `Last-Event-ID` 恢复。断流不代表
   Proposal 已确认，也不推进任何知识写入状态。
@@ -618,7 +618,7 @@ Phase 1 的范围已经确认以单篇论文深读闭环为中心；Phase 2 和 
 > 对照。系统显示 detected candidate；用户确认后固定 commit 并完成只读索引。用户从 Summary
 > 发起对话时，Agent 能以 Paper、Summary 和该代码版本为 context 给出带证据的回答。
 > 用户确认一个 Takeaway 或 Insight 后，它被写入长期知识，并能从入口 Agent 检索到。
-> 同一服务可由已授权笔记本通过 Tailscale Serve 私有 HTTPS URL 打开，但不能从普通 LAN 地址或公网访问。
+> 同一服务可由授权设备通过配置的私有入口访问。
 
 这条接缝覆盖采集、解析、Summary、对话、知识写入和检索的主闭环，同时只验证外部
 可观察行为，不绑定具体队列、数据库或模型实现。
@@ -650,7 +650,7 @@ Phase 1 的范围已经确认以单篇论文深读闭环为中心；Phase 2 和 
 - 显式 arXiv `vN` URL 在存在更高版本时仍导入 `vN`；裸 ID 在导入后冻结，打开论文时才
   创建新版本的待确认更新 Proposal。
 - Tailscale Serve 下的 SSE 心跳、断线恢复与半途断流均不丢失或推断用户确认。
-- 应用监听地址严格限制为 loopback；Tailscale Serve 是唯一远程入口，普通 LAN 与公网均不可访问。
+- 应用监听地址严格限制为 loopback。远程入口及授权边界遵循 ADR 0017。
 
 ### 15.3 质量评估集
 
